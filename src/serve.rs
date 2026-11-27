@@ -1,5 +1,6 @@
 //! The long-running server, for other services: a small JSON API and MCP over HTTP, on
-//! 127.0.0.1 only. It also picks up review-form answers every few seconds.
+//! 127.0.0.1 only. It also picks up review-form answers every few seconds, and serves a
+//! read-only browser of the asset library at /library/ (and /apps/library/, for RIDGE).
 
 use crate::engine::{Answer, Engine};
 use crate::env::Environment;
@@ -94,7 +95,9 @@ pub fn run(env: Environment, port: Option<u16>) -> anyhow::Result<()> {
                     None => StatusCode::ACCEPTED.into_response(),
                 }
             }))
-            .with_state(env.clone());
+            ;
+        let app = crate::browse::add(app, "/library");
+        let app = crate::browse::add(app, "/apps/library").with_state(env.clone());
 
         let addr = format!("127.0.0.1:{port}");
         let listener = tokio::net::TcpListener::bind(&addr).await?;

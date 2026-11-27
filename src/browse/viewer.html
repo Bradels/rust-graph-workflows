@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>3D view</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #26282d; color: #eee; font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  .bar { position: fixed; left: 0; right: 0; top: 0; display: flex; gap: 8px; align-items: center; padding: 10px 12px; background: linear-gradient(#000a, #0000); flex-wrap: wrap; }
+  .bar .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .btn { border: 1px solid #ffffff40; background: #ffffff18; color: #fff; border-radius: 8px; padding: 5px 10px; font-size: .85rem; cursor: pointer; text-decoration: none; }
+  .btn.on { background: #e0a36a; color: #222; border-color: #e0a36a; }
+  .info { position: fixed; left: 0; right: 0; bottom: 0; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); font-size: .8rem; color: #ccc; background: linear-gradient(#0000, #000a); }
+  .msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 30px; pointer-events: none; }
+  .err { color: #ff9a88; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div class="bar">
+  <a class="btn" href="#" id="back">← Back</a>
+  <span class="name" id="name"></span>
+  <span class="btn on" id="spin">Spin</span>
+  <span class="btn" id="wire">Wireframe</span>
+  <span class="btn" id="fit">Reset</span>
+  <a class="btn" id="dl" download>↓</a>
+</div>
+<div class="msg" id="msg">Loading…</div>
+<div class="info" id="info">Drag to turn · pinch or scroll to zoom · two fingers to move</div>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
+import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
+import { MTLLoader } from "three/addons/loaders/MTLLoader.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { STLLoader } from "three/addons/loaders/STLLoader.js";
+
+const rel = new URLSearchParams(location.search).get("f") || "";
+const BASE = location.pathname.replace(/[^/]*$/, "");
+const url = BASE + "file/" + rel.split("/").map(encodeURIComponent).join("/");
+const name = rel.split("/").pop();
+const ext = name.split(".").pop().toLowerCase();
+const id = rel.split("/")[2] || "";
+const folder = rel.split("/").slice(3, -1).join("/");
+document.title = name + " · 3D";
+document.getElementById("name").textContent = name;
+document.getElementById("dl").href = url;
+document.getElementById("back").href = BASE + "#/a/" + encodeURIComponent(id) + (folder ? "/" + folder.split("/").map(encodeURIComponent).join("/") : "");
+document.getElementById("back").onclick = e => { if (history.length > 1 && document.referrer.startsWith(location.origin)) { e.preventDefault(); history.back(); } };
+const msg = t => { const m = document.getElementById("msg"); m.innerHTML = t; m.style.display = t ? "flex" : "none"; };
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x26282d);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444450, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2); sun.position.set(3, 5, 4); scene.add(sun);
+const back = new THREE.DirectionalLight(0xbfd4ff, 0.8); back.position.set(-4, 2, -3); scene.add(back);
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.001, 10000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true; controls.autoRotate = true; controls.autoRotateSpeed = 1.6;
+addEventListener("resize", () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+let model = null, home = null, pixelArt = false, flipV = false;
+function frame(obj) {
+  const box = new THREE.Box3().setFromObject(obj);
+  const size = box.getSize(new THREE.Vector3()), centre = box.getCenter(new THREE.Vector3());
+  obj.position.sub(centre);
+  // Fit the whole model, whichever of the screen's width or height is tighter.
+  const r = box.getBoundingSphere(new THREE.Sphere()).radius || 1;
+  const vfov = THREE.MathUtils.degToRad(camera.fov), hfov = 2 * Math.atan(Math.tan(vfov / 2) * camera.aspect);
+  const d = r / Math.sin(Math.min(vfov, hfov) / 2) * 1.05;
+  camera.near = r / 1000; camera.far = r * 100; camera.updateProjectionMatrix();
+  home = new THREE.Vector3(1, 0.55, 1.1).normalize().multiplyScalar(d);
+  camera.position.copy(home); controls.target.set(0, 0, 0); controls.update();
+  let verts = 0, tris = 0, meshes = 0, mats = new Set();
+  obj.traverse(o => {
+    if (!o.isMesh) return;
+    meshes++;
+    const g = o.geometry; const n = g.attributes.position?.count || 0; verts += n; tris += g.index ? g.index.count / 3 : n / 3;
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => mats.add(m));
+  });
+  const fmt = x => x.toLocaleString(undefined, { maximumFractionDigits: 0 });
+  document.getElementById("info").textContent =
+    `${fmt(tris)} triangles · ${fmt(verts)} vertices · ${meshes} mesh${meshes === 1 ? "" : "es"} · ${mats.size} material${mats.size === 1 ? "" : "s"} · ` +
+    `${size.x.toPrecision(3)} × ${size.y.toPrecision(3)} × ${size.z.toPrecision(3)} units`;
+}
+// Make sure a mesh with no usable material still shows its shape.
+function tidy(obj) {
+  obj.traverse(o => {
+    if (!o.isMesh) return;
+    const ms = Array.isArray(o.material) ? o.material : [o.material];
+    ms.forEach((m, i) => {
+      if (!m) { ms[i] = new THREE.MeshStandardMaterial({ color: 0xb9b2a6, roughness: 0.7 }); return; }
+      m.side = THREE.DoubleSide;
+      if (m.color && m.color.getHex() === 0x000000 && !m.map) m.color.setHex(0xb9b2a6);
+      if (m.map) {
+        m.map.colorSpace = THREE.SRGBColorSpace;
+        if (flipV) { m.map.flipY = false; m.map.needsUpdate = true; }
+        if (pixelArt) { m.map.magFilter = THREE.NearestFilter; m.map.minFilter = THREE.NearestFilter; m.map.generateMipmaps = false; }
+      }
+    });
+    o.material = Array.isArray(o.material) ? ms : ms[0];
+  });
+  return obj;
+}
+function show(obj) { model = tidy(obj); scene.add(model); frame(model); msg(""); }
+const progress = e => { if (e.lengthComputable) msg(`Loading… ${Math.round(e.loaded / e.total * 100)}%`); };
+const fail = e => msg(`<span class="err">Couldn't open this model: ${String(e?.message || e).replace(/</g, "&lt;")}</span>`);
+
+// Minecraft models name a texture indirectly: the .mtl says "#brazier_jar", and the model's
+// .json beside it says that means "frontiercontent:item/brazier_jar", which is the picture
+// <assets>/frontiercontent/textures/item/brazier_jar.png. Follow that, and draw it crisp.
+async function minecraftTextures(infos, dir, stem) {
+  const refs = Object.values(infos).filter(i => (i.map_kd || "").startsWith("#"));
+  if (!refs.length) return;
+  const root = rel.match(/^(.*\/)[^/]+\/models\//)?.[1];
+  let tex = {};
+  try { const j = await (await fetch(dir + encodeURIComponent(stem + ".json"))).json(); tex = j.textures || {}; flipV = !!j.flip_v; } catch (_) {}
+  for (const i of refs) {
+    let t = tex[i.map_kd.slice(1)];
+    for (let n = 0; t && t.startsWith("#") && n < 5; n++) t = tex[t.slice(1)];
+    if (t && root) {
+      const [ns, p] = t.includes(":") ? t.split(":") : ["minecraft", t];
+      i.map_kd = location.origin + BASE + "file/" + (root + ns + "/textures/" + p + ".png").split("/").map(encodeURIComponent).join("/");
+      pixelArt = true;
+    } else delete i.map_kd;
+  }
+}
+
+try {
+  if (ext === "fbx") new FBXLoader().load(url, show, progress, fail);
+  else if (ext === "glb" || ext === "gltf") new GLTFLoader().load(url, g => show(g.scene), progress, fail);
+  else if (ext === "stl") new STLLoader().load(url, g => { g.computeVertexNormals(); show(new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: 0xb9b2a6, roughness: 0.6 }))); }, progress, fail);
+  else if (ext === "obj") {
+    // Use the .mtl beside it (same name) when there is one, for its colours and texture maps.
+    const dir = url.slice(0, url.lastIndexOf("/") + 1), stem = name.replace(/\.obj$/i, "");
+    const plain = () => new OBJLoader().load(url, show, progress, fail);
+    new MTLLoader().setPath(dir).load(encodeURIComponent(stem + ".mtl"), async m => {
+      await minecraftTextures(m.materialsInfo, dir, stem);
+      m.preload();
+      new OBJLoader().setMaterials(m).load(url, show, progress, fail);
+    }, undefined, plain);
+  } else msg(`<span class="err">No 3D preview for .${ext} files.</span>`);
+} catch (e) { fail(e); }
+
+document.getElementById("spin").onclick = e => { controls.autoRotate = !controls.autoRotate; e.target.classList.toggle("on", controls.autoRotate); };
+document.getElementById("wire").onclick = e => {
+  const on = e.target.classList.toggle("on");
+  model?.traverse(o => { if (o.isMesh) (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => m.wireframe = on); });
+};
+document.getElementById("fit").onclick = () => { if (home) { camera.position.copy(home); controls.target.set(0, 0, 0); } };
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+</script>
+</body>
+</html>

@@ -717,6 +717,179 @@ impl Library {
         }))
     }
 
+    // ---- reading for the browser -------------------------------------------------------------
+
+    /// Where the library's truth is: the bucket's address, or this folder.
+    pub fn home(&self) -> String {
+        match &self.well {
+            Some(w) => format!("s3://{}/{}", w.bucket.name, w.prefix),
+            None => self.root.display().to_string(),
+        }
+    }
+
+    /// Every shared file in the library (path -> bytes): the bucket's, or this folder's.
+    pub fn all_files(&self) -> Result<BTreeMap<String, u64>> {
+        if let Some(w) = &self.well {
+            return self.listing(w);
+        }
+        let mut out = BTreeMap::new();
+        for rel in self.local_files()? {
+            out.insert(rel.clone(), std::fs::metadata(self.local(&rel))?.len());
+        }
+        Ok(out)
+    }
+
+    /// A small file's bytes (a record, a key), from the bucket when there is one.
+    pub fn read_shared(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        if let Some(w) = &self.well {
+            return Ok(w.bucket.get(&w.key(rel))?.map(|o| o.bytes));
+        }
+        Ok(std::fs::read(self.local(rel)).ok())
+    }
+
+    /// A path on this machine holding the file: the working copy if it has it at this size,
+    /// otherwise a browsing cache (`.cache/files/`, outside the synced library), filled once.
+    pub fn file_on_disk(&self, rel: &str, bytes: u64) -> Result<PathBuf> {
+        if !shared(rel) || rel.split('/').any(|p| p == ".." || p.is_empty()) {
+            bail!("not a library file: {rel}");
+        }
+        let local = self.local(rel);
+        if std::fs::metadata(&local).map(|m| m.len() == bytes).unwrap_or(false) {
+            return Ok(local);
+        }
+        let cached = self.local(&format!(".cache/files/{rel}"));
+        if std::fs::metadata(&cached).map(|m| m.len() == bytes).unwrap_or(false) {
+            return Ok(cached);
+        }
+        let w = self.well.as_ref().with_context(|| format!("{rel} is not in this library"))?;
+        let o = w.bucket.get(&w.key(rel))?.with_context(|| format!("{} is missing", w.url(rel)))?;
+        write_atomic(&cached, &o.bytes)?;
+        Ok(cached)
+    }
+
+    /// Where the browser keeps its preview pictures.
+    pub fn thumb_path(&self, rel: &str) -> PathBuf {
+        self.local(&format!(".cache/thumbs/{rel}.jpg"))
+    }
+
+    /// Keep a folder in the store as (part of) one set: `assets/store/<id>/[<into>/]<path>`,
+    /// keeping its inner structure. Files are only ever added: one already there with the same
+    /// size is skipped (so a stopped upload can simply be run again), a different one is a
+    /// conflict. The set's `MANIFEST.json` (path -> sha256, bytes) gains every file. Records are
+    /// not touched: the keeper updates them.
+    pub fn store_folder(&self, id: &str, folder: &Path, into: Option<&str>, only: &[String], skip: &[String]) -> Result<Value> {
+        let w = self.need_well()?;
+        if !crate::config::valid_name(id) {
+            bail!("asset id '{id}' must be lowercase words joined by hyphens");
+        }
+        let into = into.map(|s| s.trim_matches('/').to_string()).filter(|s| !s.is_empty());
+        let ext_of = |p: &str| p.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        // The files, as paths inside the set.
+        let mut files: Vec<(PathBuf, String)> = vec![];
+        let mut dirs = vec![folder.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
+                let e = e?;
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name == "__pycache__" || name.eq_ignore_ascii_case("thumbs.db") || name.eq_ignore_ascii_case("desktop.ini") {
+                    continue;
+                }
+                if e.file_type()?.is_dir() {
+                    dirs.push(e.path());
+                    continue;
+                }
+                let inner = e.path().strip_prefix(folder)?.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join("/");
+                let ext = ext_of(&name);
+                if (!only.is_empty() && !only.contains(&ext)) || skip.contains(&ext) {
+                    continue;
+                }
+                let in_set = match &into { Some(i) => format!("{i}/{inner}"), None => inner };
+                if in_set == "MANIFEST.json" {
+                    continue;
+                }
+                files.push((e.path(), in_set));
+            }
+        }
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        let set_prefix = store_rel(id, "");
+        let existing: BTreeMap<String, u64> = self.listing(w)?.into_iter().filter(|(r, _)| r.starts_with(&set_prefix)).collect();
+
+        let queue = std::sync::Mutex::new(files.clone());
+        let done = std::sync::Mutex::new((BTreeMap::<String, Value>::new(), vec![], 0usize, 0usize, vec![]));
+        let total = files.len();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| loop {
+                    let Some((path, in_set)) = queue.lock().unwrap().pop() else { break };
+                    let rel = store_rel(id, &in_set);
+                    let r = (|| -> Result<(String, u64, &'static str)> {
+                        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                        let sha = sha256_hex(&bytes);
+                        let n = bytes.len() as u64;
+                        if let Some(have) = existing.get(&rel) {
+                            return Ok((sha, n, if *have == n { "same" } else { "conflict" }));
+                        }
+                        Ok(match w.bucket.put(&w.key(&rel), bytes, mime_for(&rel), Cond::New, &w.meta(&sha))? {
+                            Put::Written => (sha, n, "sent"),
+                            Put::Conflict => (sha, n, "conflict"),
+                        })
+                    })();
+                    let mut d = done.lock().unwrap();
+                    match r {
+                        Ok((sha, n, how)) => {
+                            match how {
+                                "sent" => d.2 += 1,
+                                "same" => d.3 += 1,
+                                _ => d.4.push(json!({"path": rel, "why": "a different file is already stored there; nothing was replaced"})),
+                            }
+                            if how != "conflict" {
+                                d.0.insert(in_set, json!({"sha256": sha, "bytes": n}));
+                            }
+                        }
+                        Err(e) => d.1.push(json!({"path": rel, "error": format!("{e:#}")})),
+                    }
+                    let finished = d.0.len() + d.1.len() + d.4.len();
+                    if finished % 50 == 0 || finished == total {
+                        eprintln!("{id}: {finished}/{total} files");
+                    }
+                });
+            }
+        });
+        let (stored, failed, sent, same, conflicts) = done.into_inner().unwrap();
+
+        // The manifest: merge with what the bucket has, written only if unchanged since read.
+        let man_rel = store_rel(id, "MANIFEST.json");
+        let mut manifest_written = false;
+        for _ in 0..10 {
+            let (mut man, cond) = match w.bucket.get(&w.key(&man_rel))? {
+                Some(o) => (serde_json::from_slice::<Value>(&o.bytes)?, Cond::Match(o.etag)),
+                None => (json!({"id": id, "made": now(), "files": {}}), Cond::New),
+            };
+            for (k, v) in &stored {
+                man["files"][k] = v.clone();
+            }
+            man["updated"] = json!(now());
+            let text = record_text(&man)?;
+            if let Put::Written = w.bucket.put(&w.key(&man_rel), text.clone(), "application/json", cond, &w.meta(&sha256_hex(&text)))? {
+                self.mirror(&man_rel, &text)?;
+                manifest_written = true;
+                break;
+            }
+        }
+        self.with_state(|st| {
+            for (k, v) in &stored {
+                st.in_well.insert(store_rel(id, k), v["bytes"].as_u64().unwrap_or(0));
+            }
+            Ok(())
+        })?;
+        let bytes: u64 = stored.values().filter_map(|v| v["bytes"].as_u64()).sum();
+        Ok(json!({
+            "set": id, "into": w.url(&set_prefix), "files": total, "sent": sent, "already_there": same,
+            "mb": (bytes as f64 / 1e6 * 10.0).round() / 10.0,
+            "failed": failed, "conflicts": conflicts, "manifest_written": manifest_written,
+        }))
+    }
+
     /// Every shared file in the working copy, as library paths with forward slashes.
     fn local_files(&self) -> Result<Vec<String>> {
         let mut out = vec![];

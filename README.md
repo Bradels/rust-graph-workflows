@@ -152,6 +152,10 @@ region = "ap-southeast-2"   # optional
   `rgw library push` sends new and changed files up; stored files are only ever added.
   `.well-sync.json` in the folder remembers what was last synced, so an edit that has not been
   synced is never overwritten: it is reported as a conflict instead.
+- `rgw library store <id> <folder> [--into sub] [--only ext,...] [--skip ext,...]` keeps a whole
+  folder in the store as one set (`assets/store/<id>/...`), eight files at a time. It only ever adds:
+  a file already there at the same size is skipped, so a stopped upload can be run again. It writes
+  the set's `MANIFEST.json` (sha256 and size per file) and leaves the record to you.
 - Credentials are never written anywhere. Give the bucket versioning, and deny deleting old
   versions in its policy, to make "never delete" hold at the bucket too.
 
@@ -166,7 +170,7 @@ into a named target folder. Generating never delivers anything.
 
 - **CLI:** `run`, `resume <run> approve|edit|retry|stop --text ... --pick v2`, `rerun <run>` (run a
   failed step again), `status [--waiting]`, `deliver`, `batch <file>`, `agents`, `check`,
-  `library pull|push`.
+  `library pull|push|store`.
 - **Claude Code (MCP over stdio):**
   `claude mcp add --scope user graph-workflows --env RGW_ENV=<path to environment.toml> -- rgw mcp`.
   Each agent becomes a tool. The other tools are `status`, `resume`, `rerun`, `deliver`, `batch`
@@ -184,6 +188,12 @@ into a named target folder. Generating never delivers anything.
   | `POST` | `/batch` | run a prep list |
   | `POST` | `/mcp` | MCP as JSON-RPC |
 
+- **Browse the library:** `rgw serve` also serves a read-only browser at `/library/` (and
+  `/apps/library/`, for a proxy such as RIDGE): how the library is stored, every asset with its tags,
+  record, versions and feedback, and a folder view of its files with previews. Pictures get small
+  thumbnails; sound plays; FBX, OBJ (with its .mtl, and Minecraft-style texture names), glTF/GLB and
+  STL open in a 3D viewer (three.js, loaded from a CDN). Files come from the working copy, or from the
+  bucket into `<library>/.cache/`, once per machine.
 - **Batch prep lists:** put one item per line, either as `<agent>: key=value | key=value` or as
   `<agent>: free description`. A free description is turned into the agent's inputs by the
   environment's `batch_model`. Each item runs until it finishes or waits for review.

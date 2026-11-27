@@ -1,6 +1,7 @@
 //! rgw: run agents defined as graphs of pieces in config files.
 
 mod batch;
+mod browse;
 mod bucket;
 mod config;
 mod deliver;
@@ -99,6 +100,20 @@ enum LibraryAction {
     Pull,
     /// Send this folder's new and changed files up. Stored files are only ever added.
     Push,
+    /// Keep a folder in the store as one set: assets/store/<id>/[<into>/]..., with its manifest.
+    Store {
+        id: String,
+        folder: PathBuf,
+        /// A subfolder inside the set to put these files in.
+        #[arg(long)]
+        into: Option<String>,
+        /// Only these file extensions (comma separated).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Leave out these file extensions (comma separated).
+        #[arg(long, value_delimiter = ',')]
+        skip: Vec<String>,
+    },
 }
 
 fn print(v: &Value) {
@@ -180,6 +195,10 @@ fn real_main() -> Result<()> {
         Cmd::Library { action } => print(&match action {
             LibraryAction::Pull => eng.lib.pull()?,
             LibraryAction::Push => eng.lib.push()?,
+            LibraryAction::Store { id, folder, into, only, skip } => {
+                let low = |v: Vec<String>| v.into_iter().map(|x| x.trim().trim_start_matches('.').to_lowercase()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+                eng.lib.store_folder(&id, &folder, into.as_deref(), &low(only), &low(skip))?
+            }
         }),
         Cmd::Mcp => mcp::stdio(&env)?,
         Cmd::Serve { port } => serve::run(env.clone(), port)?,
