@@ -1,0 +1,52 @@
+# An environment: the keys, tools and data agents run with, and which agents are loaded.
+# Keep your real one outside this repository, next to your own agent configs.
+# Paths are relative to this file unless absolute.
+
+name = "example"
+agents_dir = "agents"
+runs_dir = "runs"                 # step records, kept forever
+library = "../my-library"         # the asset library (see README: The library)
+asked_by = "owner"
+
+key_files = ["../secrets/keys.env"]   # KEY=value lines; values are never written anywhere
+
+[keys]                            # role = key name; only these are loaded
+anthropic = "ANTHROPIC_API_KEY"
+openrouter = "OPENROUTER_API_KEY"
+elevenlabs = "ELEVENLABS_API_KEY"
+openai = "OPENAI_API_KEY"
+freesound = "FREESOUND_API_KEY"
+
+[vars]                            # every template can read vars.<name>
+project = "game"
+
+[var_files]                       # text files, read into vars.<name>
+house_style = "styles/house.md"
+
+[limits]
+elevenlabs_budget_characters = 20000             # stop after this many characters...
+elevenlabs_budget_since = "2026-11-01T00:00:00Z" # ...counted from here, by ElevenLabs' usage statistics
+run_usd = 2.00                                   # stop a run once it has spent this much
+
+[terms]                           # words for origin.terms in library records
+elevenlabs = "ElevenLabs, <your plan>"
+openrouter = "OpenRouter, under the image model provider's terms"
+
+[prices."claude-opus-5-5"]        # USD per million tokens, for providers that don't report cost
+input_per_mtok = 4.0
+output_per_mtok = 20.0
+
+[deliver.game]                    # named places chosen assets can be copied to
+path = "../my-game/assets"
+by_kind = true
+
+[serve]
+port = 7310
+
+[batch_model]                     # reads free-text prep-list lines into agent inputs
+provider = "anthropic"
+model = "claude-opus-5-5"
+
+# [review]                        # optional: review from a phone through a folder-based form server
+# forms_data = "../form-server/data"
+# base_url = "https://my-pc.example.net"

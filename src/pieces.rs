@@ -1,0 +1,580 @@
+//! The four kinds of piece: model, generator, script (approval is handled by the engine).
+
+use crate::config::{AssetSpec, GeneratorPiece, ModelPiece, Piece, PieceKind, ScriptPiece};
+use crate::engine::{Engine, State, StepOut};
+use crate::library::{Asset, NewVersion, Written};
+use crate::providers::{self, cost, eleven, freesound};
+use crate::util::{sha256_hex, truncate};
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use serde_json::{Map, Value, json};
+use std::time::{Duration, Instant};
+
+pub fn run(eng: &Engine, st: &State, piece: &Piece, ctx: &Value) -> Result<StepOut> {
+    match &piece.kind {
+        PieceKind::Model(m) => model(eng, m, ctx),
+        PieceKind::Generator(g) => generator(eng, st, g, ctx),
+        PieceKind::Script(s) => script(eng, s, ctx),
+        PieceKind::Approval(_) => unreachable!("approvals are handled by the engine"),
+    }
+}
+
+// ---------------------------------------------------------------- model
+
+fn model(eng: &Engine, m: &ModelPiece, ctx: &Value) -> Result<StepOut> {
+    let system = match &m.system {
+        Some(s) => Some(eng.tpl.render(s, ctx)?),
+        None => None,
+    };
+    let prompt = eng.tpl.render(&m.prompt, ctx)?;
+    let max = m.max_tokens.unwrap_or(4000);
+    let reply = providers::text(eng.env, &m.provider, &m.model, system.as_deref(), &prompt, max, m.effort.as_deref())?;
+    let mut output = json!({"text": reply.text.trim(), "model": reply.model});
+    if m.json {
+        output["json"] = parse_json_reply(&reply.text)
+            .with_context(|| format!("the model was asked for JSON but replied: {}", truncate(&reply.text, 400)))?;
+    }
+    let hashed = format!("{}\n---\n{}", system.clone().unwrap_or_default(), prompt);
+    Ok(StepOut {
+        output,
+        resolved: json!({"provider": m.provider, "model": m.model, "system": system, "prompt": prompt, "max_tokens": max, "effort": m.effort, "usage": reply.usage}),
+        prompt_sha256: Some(sha256_hex(hashed.as_bytes())),
+        model: Some(reply.model),
+        cost: reply.cost,
+        assets: vec![],
+    })
+}
+
+pub fn parse_json_reply(text: &str) -> Result<Value> {
+    let t = text.trim();
+    let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
+    let t = t.strip_suffix("```").unwrap_or(t).trim();
+    if let Ok(v) = serde_json::from_str(t) {
+        return Ok(v);
+    }
+    let start = t.find(['{', '[']).context("no JSON in the reply")?;
+    let end = t.rfind(['}', ']']).context("no JSON in the reply")?;
+    Ok(serde_json::from_str(&t[start..=end])?)
+}
+
+// ---------------------------------------------------------------- script
+
+fn script(eng: &Engine, s: &ScriptPiece, ctx: &Value) -> Result<StepOut> {
+    let args: Vec<String> = s.command.iter().map(|a| eng.tpl.render(a, ctx)).collect::<Result<_>>()?;
+    let cwd = match &s.cwd {
+        Some(c) => Some(eng.tpl.render(c, ctx)?),
+        None => None,
+    };
+    let mut cmd = std::process::Command::new(&args[0]);
+    cmd.args(&args[1..]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.current_dir(cwd.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| eng.env.dir.clone()));
+    let mut child = cmd.spawn().with_context(|| format!("starting {}", args[0]))?;
+    let timeout = Duration::from_secs(s.timeout_secs.unwrap_or(300));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            bail!("{} timed out after {}s", args[0], timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let out = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let code = status.code();
+    if s.fail_on_error && !status.success() {
+        bail!("{} exited with {:?}: {}", args[0], code, truncate(stderr.trim(), 800));
+    }
+    Ok(StepOut {
+        output: json!({"stdout": truncate(stdout.trim(), 20000), "stderr": truncate(stderr.trim(), 4000), "code": code}),
+        resolved: json!({"command": args, "cwd": cwd}),
+        prompt_sha256: None,
+        model: None,
+        cost: json!({"usd": 0.0, "unit": "none"}),
+        assets: vec![],
+    })
+}
+
+// ---------------------------------------------------------------- generators
+
+pub const GENERATORS: &[(&str, &str)] = &[
+    ("elevenlabs.tts", "Text to speech. params: text, voice (a voice asset id@vN or an ElevenLabs voice id), model (eleven_v4), voice_settings, seed, output_format. Audio tags like [whispering] work on eleven_v4 and eleven_v3."),
+    ("elevenlabs.voice_design", "Design a voice from a description; writes each preview as a version. params: description, text (100-1000 chars, optional), model (eleven_ttv_v3), seed, guidance_scale, loudness."),
+    ("elevenlabs.voice_save", "Save a chosen design preview as a permanent voice; writes a new version holding the voice id. params: from (id@vN of the preview), name. asset is optional (taken from the preview's record)."),
+    ("elevenlabs.sfx", "Sound effect. params: text, seconds (0.5-30, optional), loop (bool), prompt_influence (0-1), model (eleven_text_to_sound_v2)."),
+    ("elevenlabs.music", "Music. params: prompt, seconds (3-300), instrumental (default true), model (music_v2_5)."),
+    ("freesound.search", "Search Freesound (CC0 and CC BY only). params: query, max_seconds, count. Writes nothing; output.candidates."),
+    ("freesound.fetch", "Save a Freesound clip (its HQ preview) into the library as sourced, with its licence and credit. params: sound (Freesound id)."),
+    ("image", "Image. params: prompt, provider (openrouter or openai), model, size and quality (openai), aspect_ratio (openrouter)."),
+];
+
+struct Gen<'a> {
+    eng: &'a Engine<'a>,
+    st: &'a State,
+    params: Map<String, Value>,
+    spec: Option<AssetSpec>,
+}
+
+impl<'a> Gen<'a> {
+    fn str(&self, k: &str) -> Option<String> {
+        match self.params.get(k) {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+    fn need(&self, k: &str) -> Result<String> {
+        self.str(k).with_context(|| format!("param '{k}' is required"))
+    }
+    fn num(&self, k: &str) -> Option<f64> {
+        match self.params.get(k) {
+            Some(Value::Number(n)) => n.as_f64(),
+            Some(Value::String(s)) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+    fn flag(&self, k: &str, default: bool) -> bool {
+        match self.params.get(k) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => matches!(s.trim(), "true" | "yes" | "1"),
+            _ => default,
+        }
+    }
+
+    fn asset(&self, made_by: &str, provider: &str) -> Result<Asset> {
+        let s = self.spec.as_ref().context("this generator needs an [pieces.asset] table (id, name, what, kind, project)")?;
+        let mut tags = vec![format!("kind:{}", s.kind), format!("project:{}", s.project)];
+        if let Some(u) = s.use_.as_ref().filter(|u| !u.is_empty()) {
+            tags.push(format!("use:{u}"));
+        }
+        if let Some(x) = s.style.as_ref().filter(|u| !u.is_empty()) {
+            tags.push(format!("style:{x}"));
+        }
+        tags.push(format!("engine:{}", s.engine.clone().filter(|e| !e.is_empty()).unwrap_or_else(|| "any".into())));
+        tags.extend(s.tags.iter().cloned());
+        Ok(Asset {
+            id: s.id.trim().to_string(),
+            name: s.name.trim().to_string(),
+            what: s.what.trim().to_string(),
+            tags,
+            made_by: format!("{made_by}, through {} agent {}", crate::library::TOOL_NAME, self.st.agent.name),
+            terms: self.eng.env.terms.get(provider).cloned(),
+            credit: None,
+            file_stem: s.file.clone().filter(|f| !f.is_empty()).unwrap_or_else(|| s.id.trim().to_string()),
+            asked_by: self.eng.env.asked_by.clone(),
+        })
+    }
+
+    fn base_fields(&self, provider: &str, model: &str, request: Value, inputs: Vec<String>, cost: Value) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("provider".into(), json!(provider));
+        m.insert("model".into(), json!(model));
+        m.insert("request".into(), request);
+        m.insert("inputs".into(), json!(inputs));
+        m.insert("cost".into(), cost);
+        m.insert("run".into(), json!(self.st.run_id));
+        m.insert("agent".into(), json!(format!("{}@{}", self.st.agent.name, self.st.agent.version)));
+        m
+    }
+}
+
+fn written_output(w: &[Written], extra: Value) -> Value {
+    let last = w.last();
+    let mut o = json!({
+        "asset": last.map(|x| x.reference()),
+        "asset_id": last.map(|x| x.id.clone()),
+        "version": last.map(|x| x.v),
+        "file": last.map(|x| x.path.display().to_string()),
+        "sha256": last.map(|x| x.sha256.clone()),
+        "bytes": last.map(|x| x.bytes),
+        "assets": w.iter().map(|x| x.reference()).collect::<Vec<_>>(),
+        "files": w.iter().map(|x| x.path.display().to_string()).collect::<Vec<_>>(),
+    });
+    if let (Some(o), Some(e)) = (o.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    o
+}
+
+fn generator(eng: &Engine, st: &State, g: &GeneratorPiece, ctx: &Value) -> Result<StepOut> {
+    let params = match eng.tpl.render_value(&Value::Object(g.params.clone()), ctx)? {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    };
+    let spec = match &g.asset {
+        Some(a) => {
+            let v = eng.tpl.render_value(&serde_json::to_value(a)?, ctx)?;
+            Some(serde_json::from_value::<AssetSpec>(v).context("asset after templating")?)
+        }
+        None => None,
+    };
+    let gn = Gen { eng, st, params, spec };
+    let mut out = match g.generator.as_str() {
+        "elevenlabs.tts" => tts(&gn)?,
+        "elevenlabs.voice_design" => voice_design(&gn)?,
+        "elevenlabs.voice_save" => voice_save(&gn)?,
+        "elevenlabs.sfx" => sfx(&gn)?,
+        "elevenlabs.music" => music(&gn)?,
+        "freesound.search" => fs_search(&gn)?,
+        "freesound.fetch" => fs_fetch(&gn)?,
+        "image" => image(&gn)?,
+        other => bail!("unknown generator '{other}'. Known: {}", GENERATORS.iter().map(|g| g.0).collect::<Vec<_>>().join(", ")),
+    };
+    if !out.assets.is_empty() {
+        let ids: Vec<String> = out.assets.iter().filter_map(|r| r.split('@').next().map(String::from)).collect();
+        out.output["library_check"] = eng.lib.check(&ids).unwrap_or_else(|e| json!(format!("check failed to run: {e:#}")));
+    }
+    Ok(out)
+}
+
+fn main_text_hash(v: &Value) -> Option<String> {
+    for k in ["text", "prompt", "voice_description", "query"] {
+        if let Some(s) = v[k].as_str() {
+            return Some(sha256_hex(s.as_bytes()));
+        }
+    }
+    None
+}
+
+/// A voice given as a library asset (`id@vN` or an id with a chosen version) or a raw voice id.
+fn resolve_voice(g: &Gen, voice: &str) -> Result<(String, Option<String>, Vec<String>)> {
+    let (id, v) = crate::library::parse_ref(voice)?;
+    if v.is_some() || g.eng.lib.read(&id)?.is_some() {
+        let (ver, _, n) = g.eng.lib.version(voice)?;
+        let vid = ver["request"]["voice_id"].as_str().with_context(|| {
+            format!("{id}@v{n} holds no saved voice_id (a design preview?). Save the chosen preview with elevenlabs.voice_save first")
+        })?;
+        let name = ver["request"]["voice_name"].as_str().map(String::from);
+        return Ok((vid.to_string(), name, vec![format!("{id}@v{n}")]));
+    }
+    Ok((voice.to_string(), None, vec![]))
+}
+
+fn tts(g: &Gen) -> Result<StepOut> {
+    let text = g.need("text")?;
+    let (voice_id, voice_name, inputs) = resolve_voice(g, &g.need("voice")?)?;
+    let model = g.str("model").unwrap_or_else(|| "eleven_v4".into());
+    let format = g.str("output_format").unwrap_or_else(|| "mp3_44100_128".into());
+    let mut body = json!({"text": text, "model_id": model});
+    for k in ["voice_settings", "seed", "language_code", "previous_text", "next_text"] {
+        if let Some(v) = g.params.get(k).filter(|v| !v.is_null()) {
+            body[k] = v.clone();
+        }
+    }
+    let before = eleven::guard(g.eng.env)?;
+    let (audio, cc) = eleven::tts(g.eng.env, &voice_id, &body, &format)?;
+    let c = eleven::record(g.eng.env, "text-to-speech", cc, before, &g.st.run_id);
+    let mut request = body.clone();
+    request["voice_id"] = json!(voice_id);
+    if let Some(n) = &voice_name {
+        request["voice_name"] = json!(n);
+    }
+    request["output_format"] = json!(format);
+    let asset = g.asset("ElevenLabs text to speech", "elevenlabs")?;
+    let w = g.eng.lib.add_version(&asset, NewVersion {
+        ext: "mp3", bytes: &audio, mime: "audio/mpeg", source: "ai-generated", license: "provider-terms",
+        fields: g.base_fields("elevenlabs", &model, request.clone(), inputs, c.clone()),
+    })?;
+    Ok(StepOut {
+        output: written_output(&[w.clone()], json!({"voice_id": voice_id, "text": request["text"]})),
+        prompt_sha256: main_text_hash(&request),
+        resolved: request,
+        model: Some(model),
+        cost: c,
+        assets: vec![w.reference()],
+    })
+}
+
+fn voice_design(g: &Gen) -> Result<StepOut> {
+    let description = g.need("description")?;
+    let model = g.str("model").unwrap_or_else(|| "eleven_ttv_v3".into());
+    let format = g.str("output_format").unwrap_or_else(|| "mp3_44100_128".into());
+    let mut body = json!({"voice_description": description, "model_id": model});
+    match g.str("text") {
+        Some(t) => {
+            let n = t.chars().count();
+            if !(100..=1000).contains(&n) {
+                bail!("voice design text must be 100 to 1000 characters (it is {n}); leave it out to let ElevenLabs write one");
+            }
+            body["text"] = json!(t);
+        }
+        None => body["auto_generate_text"] = json!(true),
+    }
+    for k in ["seed", "guidance_scale", "loudness", "should_enhance"] {
+        if let Some(v) = g.params.get(k).filter(|v| !v.is_null()) {
+            body[k] = v.clone();
+        }
+    }
+    let before = eleven::guard(g.eng.env)?;
+    let (resp, cc) = eleven::design(g.eng.env, &body, &format)?;
+    let c = eleven::record(g.eng.env, "voice-design", cc, before, &g.st.run_id);
+    let previews = resp["previews"].as_array().cloned().unwrap_or_default();
+    if previews.is_empty() {
+        bail!("ElevenLabs voice design returned no previews");
+    }
+    let asset = g.asset("ElevenLabs voice design", "elevenlabs")?;
+    let mut written = vec![];
+    let n = previews.len();
+    for (i, p) in previews.iter().enumerate() {
+        let audio = base64::engine::general_purpose::STANDARD.decode(p["audio_base_64"].as_str().unwrap_or(""))?;
+        let mut request = body.clone();
+        request["text"] = resp["text"].clone();
+        request["generated_voice_id"] = p["generated_voice_id"].clone();
+        request["preview"] = json!(format!("{} of {}", i + 1, n));
+        request["output_format"] = json!(format);
+        // The call's cost goes on the first preview only, so it is counted once.
+        let vc = if i == 0 { c.clone() } else { cost(None, Some(0.0), "elevenlabs-characters", false) };
+        let mut fields = g.base_fields("elevenlabs", &model, request, vec![], vc);
+        fields.insert("duration_secs".into(), p["duration_secs"].clone());
+        let w = g.eng.lib.add_version(&asset, NewVersion {
+            ext: "mp3", bytes: &audio, mime: p["media_type"].as_str().unwrap_or("audio/mpeg"), source: "ai-generated",
+            license: "provider-terms", fields,
+        })?;
+        written.push(w);
+    }
+    Ok(StepOut {
+        output: written_output(&written, json!({"sample_text": resp["text"]})),
+        prompt_sha256: Some(sha256_hex(description.as_bytes())),
+        resolved: body,
+        model: Some(model),
+        cost: c,
+        assets: written.iter().map(|w| w.reference()).collect(),
+    })
+}
+
+fn voice_save(g: &Gen) -> Result<StepOut> {
+    let from = g.need("from")?;
+    let (ver, path, n) = g.eng.lib.version(&from)?;
+    let (id, _) = crate::library::parse_ref(&from)?;
+    let gen_id = ver["request"]["generated_voice_id"].as_str().context("that version is not a voice design preview")?;
+    let description = g.str("description").or_else(|| ver["request"]["voice_description"].as_str().map(String::from)).unwrap_or_default();
+    let rec = g.eng.lib.read(&id)?.context("no record")?;
+    let name = g.str("name").unwrap_or_else(|| rec["name"].as_str().unwrap_or(&id).to_string());
+    let body = json!({"voice_name": name, "voice_description": description, "generated_voice_id": gen_id});
+    let saved = eleven::save_voice(g.eng.env, &body)?;
+    let voice_id = saved["voice_id"].as_str().context("ElevenLabs returned no voice_id")?.to_string();
+    let audio = std::fs::read(&path)?;
+    let asset = match &g.spec {
+        Some(_) => g.asset("ElevenLabs voice design", "elevenlabs")?,
+        None => Asset {
+            id: id.clone(),
+            name: rec["name"].as_str().unwrap_or(&id).to_string(),
+            what: rec["what"].as_str().unwrap_or("").to_string(),
+            tags: rec["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str())
+                .filter(|t| !t.starts_with("state:") && !t.starts_with("care:")).map(String::from).collect(),
+            made_by: rec["origin"]["made_by"].as_str().unwrap_or("").to_string(),
+            terms: None, credit: None,
+            file_stem: std::path::Path::new(ver["file"].as_str().unwrap_or("voice.mp3")).file_stem().unwrap().to_string_lossy().to_string(),
+            asked_by: g.eng.env.asked_by.clone(),
+        },
+    };
+    let mut request = body.clone();
+    request["voice_id"] = json!(voice_id);
+    request["from_preview"] = json!(format!("{id}@v{n}"));
+    let mut fields = g.base_fields("elevenlabs", ver["model"].as_str().unwrap_or("eleven_ttv_v3"), request.clone(), vec![format!("{id}@v{n}")], cost(Some(0.0), None, "none", false));
+    fields.insert("from_feedback".into(), json!(format!("v{n:03}: chosen preview, saved as a voice")));
+    let w = g.eng.lib.add_version(&asset, NewVersion {
+        ext: path.extension().and_then(|e| e.to_str()).unwrap_or("mp3"),
+        bytes: &audio, mime: ver["mime"].as_str().unwrap_or("audio/mpeg"), source: "ai-generated", license: "provider-terms",
+        fields,
+    })?;
+    // The reviewer already picked this one; the saved voice becomes the chosen version.
+    if g.flag("choose", true) {
+        g.eng.lib.choose(&w.id, w.v)?;
+    }
+    Ok(StepOut {
+        output: written_output(&[w.clone()], json!({"voice_id": voice_id, "voice": w.reference()})),
+        prompt_sha256: None,
+        resolved: request,
+        model: None,
+        cost: cost(Some(0.0), None, "none", false),
+        assets: vec![w.reference()],
+    })
+}
+
+fn sfx(g: &Gen) -> Result<StepOut> {
+    let text = g.need("text")?;
+    let model = g.str("model").unwrap_or_else(|| "eleven_text_to_sound_v2".into());
+    let format = g.str("output_format").unwrap_or_else(|| "mp3_44100_128".into());
+    let mut body = json!({"text": text, "model_id": model, "loop": g.flag("loop", false)});
+    if let Some(s) = g.num("seconds") {
+        body["duration_seconds"] = json!((s.clamp(0.5, 30.0) * 100.0).round() / 100.0);
+    }
+    if let Some(p) = g.num("prompt_influence") {
+        body["prompt_influence"] = json!(p.clamp(0.0, 1.0));
+    }
+    let before = eleven::guard(g.eng.env)?;
+    let (audio, cc) = eleven::sfx(g.eng.env, &body, &format)?;
+    let c = eleven::record(g.eng.env, "sound-generation", cc, before, &g.st.run_id);
+    let mut request = body.clone();
+    request["output_format"] = json!(format);
+    let asset = g.asset("ElevenLabs sound effects", "elevenlabs")?;
+    let w = g.eng.lib.add_version(&asset, NewVersion {
+        ext: "mp3", bytes: &audio, mime: "audio/mpeg", source: "ai-generated", license: "provider-terms",
+        fields: g.base_fields("elevenlabs", &model, request.clone(), vec![], c.clone()),
+    })?;
+    Ok(StepOut {
+        output: written_output(&[w.clone()], json!({"text": request["text"], "prompt": request["prompt"]})),
+        prompt_sha256: main_text_hash(&request),
+        resolved: request,
+        model: Some(model),
+        cost: c,
+        assets: vec![w.reference()],
+    })
+}
+
+fn music(g: &Gen) -> Result<StepOut> {
+    let prompt = g.need("prompt")?;
+    let model = g.str("model").unwrap_or_else(|| "music_v2_5".into());
+    let format = g.str("output_format").unwrap_or_else(|| "mp3_44100_128".into());
+    let secs = g.num("seconds").unwrap_or(60.0).clamp(3.0, 300.0);
+    let body = json!({
+        "prompt": prompt, "model_id": model,
+        "music_length_ms": (secs * 1000.0) as u64,
+        "force_instrumental": g.flag("instrumental", true),
+    });
+    let before = eleven::guard(g.eng.env)?;
+    let (audio, cc) = eleven::music(g.eng.env, &body, &format)?;
+    let c = eleven::record(g.eng.env, "music", cc, before, &g.st.run_id);
+    let mut request = body.clone();
+    request["output_format"] = json!(format);
+    let asset = g.asset("ElevenLabs music", "elevenlabs")?;
+    let w = g.eng.lib.add_version(&asset, NewVersion {
+        ext: "mp3", bytes: &audio, mime: "audio/mpeg", source: "ai-generated", license: "provider-terms",
+        fields: g.base_fields("elevenlabs", &model, request.clone(), vec![], c.clone()),
+    })?;
+    Ok(StepOut {
+        output: written_output(&[w.clone()], json!({"text": request["text"], "prompt": request["prompt"]})),
+        prompt_sha256: main_text_hash(&request),
+        resolved: request,
+        model: Some(model),
+        cost: c,
+        assets: vec![w.reference()],
+    })
+}
+
+fn fs_search(g: &Gen) -> Result<StepOut> {
+    // One query, or several tried in order (specific to broad) until enough are found.
+    let queries: Vec<String> = match g.params.get("query") {
+        Some(Value::Array(a)) => a.iter().filter_map(|q| q.as_str().map(String::from)).filter(|q| !q.trim().is_empty()).collect(),
+        _ => vec![g.need("query")?],
+    };
+    if queries.is_empty() {
+        bail!("param 'query' is empty");
+    }
+    let count = g.num("count").unwrap_or(8.0) as u32;
+    let max = g.num("max_seconds");
+    let mut results: Vec<Value> = vec![];
+    let mut tried = vec![];
+    for q in &queries {
+        tried.push(q.clone());
+        for r in freesound::search(g.eng.env, q, max, count)? {
+            if !results.iter().any(|x| x["id"] == r["id"]) {
+                results.push(r);
+            }
+        }
+        if results.len() >= count as usize {
+            break;
+        }
+    }
+    results.truncate(count as usize);
+    let query = tried.join(" / ");
+    let candidates: Vec<Value> = results
+        .iter()
+        .map(|r| {
+            let lic = r["license"].as_str().unwrap_or("");
+            json!({
+                "id": r["id"], "name": r["name"], "by": r["username"],
+                "licence": freesound::licence(lic).map(|l| l.1).unwrap_or(lic),
+                "seconds": r["duration"].as_f64().map(|d| (d * 10.0).round() / 10.0),
+                "description": truncate(r["description"].as_str().unwrap_or("").trim(), 300),
+                "tags": r["tags"].as_array().map(|t| t.iter().take(12).cloned().collect::<Vec<_>>()),
+                "rating": r["avg_rating"], "downloads": r["num_downloads"], "url": r["url"],
+                "preview": r["previews"]["preview-hq-mp3"],
+            })
+        })
+        .collect();
+    let request = json!({"query": query, "max_seconds": max, "count": count, "licences": ["CC0", "CC BY"]});
+    Ok(StepOut {
+        output: json!({"count": candidates.len(), "candidates": candidates}),
+        prompt_sha256: main_text_hash(&request),
+        resolved: request,
+        model: None,
+        cost: cost(Some(0.0), None, "none", false),
+        assets: vec![],
+    })
+}
+
+fn fs_fetch(g: &Gen) -> Result<StepOut> {
+    let sound: u64 = g.need("sound")?.trim().parse().context("param 'sound' must be a Freesound id (a number)")?;
+    let s = freesound::sound(g.eng.env, sound)?;
+    let lic_url = s["license"].as_str().unwrap_or("");
+    let (lic_tag, lic_words) = freesound::licence(lic_url)
+        .with_context(|| format!("Freesound {sound} is under {lic_url}, which the library cannot record (CC0 or CC BY only)"))?;
+    let preview = s["previews"]["preview-hq-mp3"].as_str().context("no HQ preview")?;
+    let audio = freesound::download(preview)?;
+    let credit = format!("\"{}\" by {} (freesound.org/s/{}), {}", s["name"].as_str().unwrap_or(""), s["username"].as_str().unwrap_or(""), sound, lic_words);
+    let mut asset = g.asset("Freesound (sourced, not generated)", "freesound")?;
+    asset.terms = None;
+    if lic_tag == "cc-by" {
+        asset.credit = Some(credit.clone());
+    }
+    let request = json!({
+        "freesound_id": sound, "name": s["name"], "by": s["username"], "url": s["url"],
+        "license_url": lic_url, "file": "preview-hq-mp3 (about 128 kbps; the original needs OAuth2)",
+        "seconds": s["duration"],
+    });
+    let mut fields = g.base_fields("freesound", "none", request.clone(), vec![], cost(Some(0.0), None, "none", false));
+    fields.insert("credit".into(), json!(credit));
+    let w = g.eng.lib.add_version(&asset, NewVersion {
+        ext: "mp3", bytes: &audio, mime: "audio/mpeg", source: "downloaded", license: lic_tag, fields,
+    })?;
+    Ok(StepOut {
+        output: written_output(&[w.clone()], json!({"credit": credit, "licence": lic_words})),
+        prompt_sha256: None,
+        resolved: request,
+        model: None,
+        cost: cost(Some(0.0), None, "none", false),
+        assets: vec![w.reference()],
+    })
+}
+
+fn image(g: &Gen) -> Result<StepOut> {
+    let prompt = g.need("prompt")?;
+    let provider = g.str("provider").unwrap_or_else(|| "openrouter".into());
+    let (img, request) = match provider.as_str() {
+        "openai" => {
+            let model = g.str("model").unwrap_or_else(|| "gpt-image-2".into());
+            let size = g.str("size").unwrap_or_else(|| "1536x1024".into());
+            let quality = g.str("quality").unwrap_or_else(|| "medium".into());
+            let img = providers::image_openai(g.eng.env, &model, &prompt, &size, &quality)?;
+            (img, json!({"prompt": prompt, "model": model, "size": size, "quality": quality, "n": 1}))
+        }
+        "openrouter" => {
+            let model = g.need("model")?;
+            let aspect = g.str("aspect_ratio");
+            let img = providers::image_openrouter(g.eng.env, &model, &prompt, aspect.as_deref())?;
+            (img, json!({"prompt": prompt, "model": model, "aspect_ratio": aspect}))
+        }
+        p => bail!("image provider must be openrouter or openai, not '{p}'"),
+    };
+    let asset = g.asset(&format!("{} image model {}", provider, img.model), &provider)?;
+    let mut fields = g.base_fields(&provider, &img.model, request.clone(), vec![], img.cost.clone());
+    fields.insert("usage".into(), img.usage.clone());
+    let w = g.eng.lib.add_version(&asset, NewVersion {
+        ext: &img.ext, bytes: &img.bytes, mime: &img.mime, source: "ai-generated", license: "provider-terms", fields,
+    })?;
+    Ok(StepOut {
+        output: written_output(&[w.clone()], json!({"text": request["text"], "prompt": request["prompt"]})),
+        prompt_sha256: main_text_hash(&request),
+        resolved: request,
+        model: Some(img.model.clone()),
+        cost: img.cost,
+        assets: vec![w.reference()],
+    })
+}

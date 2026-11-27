@@ -1,0 +1,150 @@
+name = "sound-effect"
+version = "0.2.0"
+description = "A sound effect: search Freesound first (CC0 and CC BY only), and generate with ElevenLabs only if nothing fits. A Freesound clip is saved as sourced, with its licence and credit. Review, keep. Retry after a Freesound clip generates one instead."
+changelog = ["0.1.0 (2026-11-27): first version.", "0.2.0 (2026-11-27): three search queries, specific to broad, because four-word queries often found nothing; clips up to four times the asked length."]
+
+[[inputs]]
+name = "id"
+description = "Library id, e.g. game-door-slam."
+[[inputs]]
+name = "name"
+description = "What the reviewer would call it."
+[[inputs]]
+name = "description"
+description = "The sound, in plain words: what makes it, where, how big, how long."
+[[inputs]]
+name = "seconds"
+type = "number"
+required = false
+description = "Length in seconds (0.5 to 30). Leave out to let it decide."
+[[inputs]]
+name = "loop"
+type = "boolean"
+default = false
+description = "A seamless loop (generated sounds only)."
+[[inputs]]
+name = "search"
+type = "boolean"
+default = true
+description = "Look on Freesound first."
+
+[[edges]]
+from = "start"
+when = "inputs.search"
+to = "keywords"
+[[edges]]
+from = "start"
+to = "generate"
+
+[[pieces]]
+id = "keywords"
+kind = "model"
+provider = "anthropic"
+model = "claude-opus-5-5"
+effort = "low"
+max_tokens = 500
+json = true
+prompt = """Give three Freesound search queries for this sound effect, from most specific to broadest. Freesound needs every word to match, so keep each to 2 or 3 plain English keywords, no quotes or operators.
+{{ inputs.description }}
+Reply with JSON only: {"queries": ["...", "...", "..."]}"""
+
+[[pieces]]
+id = "search"
+kind = "generator"
+generator = "freesound.search"
+[pieces.params]
+query = "{{ steps.keywords.json.queries }}"
+max_seconds = "{{ inputs.seconds * 4 if inputs.seconds else 60 }}"
+count = 10
+
+[[pieces]]
+id = "judge"
+kind = "model"
+provider = "anthropic"
+model = "claude-opus-5-5"
+effort = "low"
+max_tokens = 1500
+json = true
+prompt = """A game master needs this sound effect:
+{{ inputs.description }}{% if inputs.seconds %} (about {{ inputs.seconds }} seconds){% endif %}{% if inputs.loop %}, as a loop{% endif %}.
+
+Freesound found these (name, description, tags, length, licence):
+{{ steps.search.candidates | tojson_pretty }}
+
+Pick the one most likely to fit as is, judged from its name, description and tags. If none clearly fits, pick none: a generated sound is the fallback.
+Reply with JSON only: {"pick": <id number or null>, "why": "<one sentence>"}"""
+
+[[pieces]]
+id = "fetch"
+kind = "generator"
+generator = "freesound.fetch"
+[pieces.asset]
+id = "{{ inputs.id }}"
+name = "{{ inputs.name }}"
+what = "{{ inputs.description }}"
+kind = "sound"
+project = "{{ vars.project }}"
+use = "sfx"
+file = "sound"
+[pieces.params]
+sound = "{{ steps.judge.json.pick }}"
+
+[[pieces]]
+id = "generate"
+kind = "generator"
+generator = "elevenlabs.sfx"
+[pieces.asset]
+id = "{{ inputs.id }}"
+name = "{{ inputs.name }}"
+what = "{{ inputs.description }}"
+kind = "sound"
+project = "{{ vars.project }}"
+use = "sfx"
+file = "sound"
+[pieces.params]
+text = "{% if steps.review.decision == 'edit' %}{{ steps.review.text }}{% else %}{{ inputs.description }}{% if steps.review.decision == 'retry' and steps.review.text %}. {{ steps.review.text }}{% endif %}{% endif %}"
+seconds = "{{ inputs.seconds }}"
+loop = "{{ inputs.loop }}"
+prompt_influence = 0.4
+
+[[pieces]]
+id = "review"
+kind = "approval"
+review = ["fetch", "generate"]
+latest = true
+message = "{{ inputs.name }}{% if steps.fetch.asset and (not steps.generate.asset or steps.fetch._seq > steps.generate._seq) %} (from Freesound: {{ steps.judge.json.why }}){% else %} (generated){% endif %}. Approve to keep. Retry generates a new one with your notes. Edit replaces the description."
+
+[[edges]]
+from = "keywords"
+to = "search"
+[[edges]]
+from = "search"
+when = "steps.search.count == 0"
+to = "generate"
+[[edges]]
+from = "search"
+to = "judge"
+[[edges]]
+from = "judge"
+when = "steps.judge.json.pick"
+to = "fetch"
+[[edges]]
+from = "judge"
+to = "generate"
+[[edges]]
+from = "fetch"
+to = "review"
+[[edges]]
+from = "generate"
+to = "review"
+[[edges]]
+from = "review"
+on = "retry"
+to = "generate"
+[[edges]]
+from = "review"
+on = "edit"
+to = "generate"
+
+[outputs]
+asset = "{{ steps.review.asset }}"

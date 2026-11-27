@@ -1,0 +1,86 @@
+name = "voice-line"
+version = "0.1.0"
+description = "Speak one line in an NPC's voice, review it, keep it. Performance tags such as [whispering], [shouting] or [laughing] can go in the line. On retry, the reviewer's notes go to a model that re-marks the line's delivery tags (the words stay), then it is spoken again."
+changelog = ["0.1.0 (2026-11-27): first version, eleven_v4."]
+
+[[inputs]]
+name = "id"
+description = "Library id for the line, e.g. game-guard-greeting."
+[[inputs]]
+name = "name"
+description = "What the reviewer would call it, e.g. 'The Steward's greeting'."
+[[inputs]]
+name = "line"
+description = "The words, with any performance tags, e.g. '[whispering] Do not wake the clockwork.'"
+[[inputs]]
+name = "voice"
+description = "The voice asset, e.g. game-guard-voice (uses its chosen version) or game-guard-voice@v4."
+[[inputs]]
+name = "context"
+required = false
+default = ""
+description = "Who is speaking and when, for the record and for re-directing on retry."
+[[inputs]]
+name = "model"
+required = false
+default = "eleven_v4"
+options = ["eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_multilingual_v2"]
+
+[[pieces]]
+id = "speak"
+kind = "generator"
+generator = "elevenlabs.tts"
+[pieces.asset]
+id = "{{ inputs.id }}"
+name = "{{ inputs.name }}"
+what = "{{ inputs.context or inputs.name }}: {{ inputs.line }}"
+kind = "voice"
+project = "{{ vars.project }}"
+use = "character"
+file = "line"
+[pieces.params]
+text = "{% if steps.review.decision == 'edit' %}{{ steps.review.text }}{% elif steps.review.decision == 'retry' and steps.direct.text %}{{ steps.direct.text }}{% else %}{{ inputs.line }}{% endif %}"
+voice = "{{ inputs.voice }}"
+model = "{{ inputs.model }}"
+
+[[pieces]]
+id = "review"
+kind = "approval"
+review = "speak"
+message = "{{ inputs.name }}: \"{{ steps.speak.text }}\". Approve to keep it. Retry with notes on the delivery (the words stay; the delivery tags change). Edit to give new words or tags yourself."
+
+[[pieces]]
+id = "direct"
+kind = "model"
+provider = "anthropic"
+model = "claude-opus-5-5"
+effort = "low"
+max_tokens = 2000
+system = "You direct voice actors for a tabletop game. The voice model reads performance tags in square brackets, such as [whispering], [shouting], [laughing], [sighs], [slowly], [dry], [menacing], [warmly], placed before the words they colour. You may add, remove or move tags. Keep every spoken word exactly as given. Reply with the line only."
+prompt = """Line as last spoken:
+{{ steps.speak.text }}
+
+Who and when: {{ inputs.context or inputs.name }}
+
+The director's notes on that take:
+{{ steps.review.text or "Try a different take." }}
+
+Rewrite the line's tags to answer the notes."""
+
+[[edges]]
+from = "speak"
+to = "review"
+[[edges]]
+from = "review"
+on = "retry"
+to = "direct"
+[[edges]]
+from = "review"
+on = "edit"
+to = "speak"
+[[edges]]
+from = "direct"
+to = "speak"
+
+[outputs]
+asset = "{{ steps.review.asset }}"

@@ -1,0 +1,61 @@
+name = "image"
+version = "0.1.0"
+description = "A handout picture from a prompt plus the house style. Never any text in the image: the app draws all lettering. Review, keep."
+changelog = ["0.1.0 (2026-11-27): first version, through OpenRouter."]
+
+[[inputs]]
+name = "id"
+description = "Library id, e.g. game-throne-room."
+[[inputs]]
+name = "name"
+description = "What the reviewer would call it."
+[[inputs]]
+name = "prompt"
+description = "What the picture shows."
+[[inputs]]
+name = "aspect_ratio"
+default = "3:2"
+options = ["1:1", "3:2", "2:3", "16:9", "9:16", "4:3", "3:4"]
+[[inputs]]
+name = "model"
+default = "google/gemini-3-pro-image"
+description = "An OpenRouter image model."
+
+[[pieces]]
+id = "paint"
+kind = "generator"
+generator = "image"
+[pieces.asset]
+id = "{{ inputs.id }}"
+name = "{{ inputs.name }}"
+what = "Handout picture: {{ inputs.prompt }}"
+kind = "image"
+project = "{{ vars.project }}"
+file = "picture"
+[pieces.params]
+provider = "openrouter"
+model = "{{ inputs.model }}"
+aspect_ratio = "{{ inputs.aspect_ratio }}"
+prompt = """{{ vars.house_style }}
+
+The picture: {% if steps.review.decision == 'edit' %}{{ steps.review.text }}{% else %}{{ inputs.prompt }}{% if steps.review.decision == 'retry' and steps.review.text %}
+Changes from the last attempt: {{ steps.review.text }}{% endif %}{% endif %}
+
+Absolutely no text anywhere in the image: no letters, words, numbers, runes, signs, captions, labels, signatures or watermarks."""
+
+[[pieces]]
+id = "review"
+kind = "approval"
+review = "paint"
+message = "{{ inputs.name }}. Approve to keep. Retry with what to change. Edit replaces the prompt."
+
+[[edges]]
+from = "paint"
+to = "review"
+[[edges]]
+from = "review"
+when = "steps.review.decision in ['retry', 'edit']"
+to = "paint"
+
+[outputs]
+asset = "{{ steps.review.asset }}"

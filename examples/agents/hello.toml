@@ -1,0 +1,30 @@
+name = "hello"
+version = "0.1.0"
+description = "The smallest agent: one model call, then a script that counts the words. Makes no assets."
+changelog = ["0.1.0: first version."]
+
+[[inputs]]
+name = "topic"
+description = "What to write a line about."
+
+[[pieces]]
+id = "write"
+kind = "model"
+provider = "anthropic"
+model = "claude-opus-5-5"
+effort = "low"
+max_tokens = 1000
+prompt = "Write one vivid sentence about {{ inputs.topic }}. Reply with the sentence only."
+
+[[pieces]]
+id = "count"
+kind = "script"
+command = ["python", "-c", "import sys; print(len(sys.argv[1].split()))", "{{ steps.write.text }}"]
+
+[[edges]]
+from = "write"
+to = "count"
+
+[outputs]
+line = "{{ steps.write.text }}"
+words = "{{ steps.count.stdout }}"
