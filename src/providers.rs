@@ -95,6 +95,38 @@ pub fn anthropic(env: &Environment, model: &str, system: Option<&str>, prompt: &
     })
 }
 
+/// One raw Messages API call (tools, multi-turn). Returns the reply and its cost.
+pub fn anthropic_messages(env: &Environment, model: &str, mut body: Value) -> Result<(Value, Value)> {
+    let fallback = ["claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"].contains(&model);
+    if fallback {
+        body["fallbacks"] = json!("default");
+    }
+    let mut req = client(600)
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", env.key("anthropic")?)
+        .header("anthropic-version", "2023-06-01")
+        .json(&body);
+    if fallback {
+        req = req.header("anthropic-beta", "server-side-fallback-2026-07-01");
+    }
+    let resp = req.send().context("calling Anthropic")?;
+    let status = resp.status();
+    let text = resp.text()?;
+    if !status.is_success() {
+        return Err(fail(env, "Anthropic messages", status, &text));
+    }
+    let j: Value = serde_json::from_str(&text)?;
+    let served = j["model"].as_str().unwrap_or(model).to_string();
+    let usage = &j["usage"];
+    let (i, o) = (usage["input_tokens"].as_f64().unwrap_or(0.0), usage["output_tokens"].as_f64().unwrap_or(0.0));
+    let cr = usage["cache_read_input_tokens"].as_f64().unwrap_or(0.0);
+    let cw = usage["cache_creation_input_tokens"].as_f64().unwrap_or(0.0);
+    let usd = env.prices.get(&served).or(env.prices.get(model)).map(|p| {
+        (i * p.input_per_mtok + cw * p.input_per_mtok * 1.25 + cr * p.input_per_mtok * 0.1 + o * p.output_per_mtok) / 1e6
+    });
+    Ok((j, cost(usd, Some(i + o + cr + cw), "tokens", true)))
+}
+
 pub fn openrouter(env: &Environment, model: &str, system: Option<&str>, prompt: &str, max_tokens: u32) -> Result<TextReply> {
     let mut messages = vec![];
     if let Some(s) = system {

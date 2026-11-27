@@ -571,5 +571,6 @@ pub fn kind_name(k: &PieceKind) -> &'static str {
         PieceKind::Generator(_) => "generator",
         PieceKind::Script(_) => "script",
         PieceKind::Approval(_) => "approval",
+        PieceKind::Agent(_) => "agent",
     }
 }

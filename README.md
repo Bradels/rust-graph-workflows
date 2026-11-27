@@ -84,6 +84,7 @@ to = "speak"                       # a loop
 | `generator` | makes or fetches an asset and writes it into the library | `asset` (`id@vN`), `assets`, `file`, `sha256`, ... |
 | `script` | runs a command (arguments are templates) | `stdout`, `stderr`, `code` |
 | `approval` | pauses until a person answers `approve`, `edit`, `retry` or `stop` | `decision`, `text`, `pick`, `asset` |
+| `agent` | a model that uses tools in a loop until it's done; the tools come from an app's MCP server over HTTP | `text`, `calls`, `turns`, `seconds`, `model` |
 
 Generators (`rgw generators` lists their parameters):
 
@@ -95,6 +96,30 @@ Generators (`rgw generators` lists their parameters):
 - `freesound.search` and `freesound.fetch`: sourced sounds, limited to CC0 and CC BY. The licence
   and the credit are recorded with the sound.
 - `image`: images through OpenRouter or OpenAI.
+
+An **agent** piece lets the app that owns the state define what the model may do, while the Crew
+runs the loop, keeps the record and counts the cost. The app serves MCP as JSON-RPC over HTTP
+(`initialize`, `tools/list`, `tools/call`); the piece sends `Authorization: Bearer <token>`, and the
+token is never recorded. Only `anthropic` for now.
+
+```toml
+[[pieces]]
+id = "act"
+kind = "agent"
+provider = "anthropic"
+model = "claude-sonnet-5-5"
+effort = "low"
+max_turns = 10                      # model turns before it gives up
+system = "..."
+prompt = "{{ inputs.request }}"
+[pieces.tools]
+mcp = "{{ inputs.console }}/api/agent/mcp"
+token = "{{ inputs.token }}"
+# allow = ["get_table", "damage"]   # only these tools
+```
+
+Each tool call is recorded in the step's output (`calls`: tool, input, result, error). The assistant's
+turns go back to the model unchanged, and the tools and system prompt are cached.
 
 An approval's answer becomes feedback on the asset version it is about. `approve` also marks that
 version as chosen. If an approval reviews several pieces, `latest = true` reviews only the one

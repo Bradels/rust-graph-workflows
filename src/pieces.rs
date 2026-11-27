@@ -1,6 +1,6 @@
-//! The four kinds of piece: model, generator, script (approval is handled by the engine).
+//! The kinds of piece: model, agent, generator, script (approval is handled by the engine).
 
-use crate::config::{AssetSpec, GeneratorPiece, ModelPiece, Piece, PieceKind, ScriptPiece};
+use crate::config::{AgentPiece, AssetSpec, GeneratorPiece, ModelPiece, Piece, PieceKind, ScriptPiece};
 use crate::engine::{Engine, State, StepOut};
 use crate::library::{Asset, NewVersion, Written};
 use crate::providers::{self, cost, eleven, freesound};
@@ -16,6 +16,7 @@ pub fn run(eng: &Engine, st: &State, piece: &Piece, ctx: &Value) -> Result<StepO
         PieceKind::Generator(g) => generator(eng, st, g, ctx),
         PieceKind::Script(s) => script(eng, s, ctx),
         PieceKind::Approval(_) => unreachable!("approvals are handled by the engine"),
+        PieceKind::Agent(a) => agent(eng, a, ctx),
     }
 }
 
@@ -41,6 +42,162 @@ fn model(eng: &Engine, m: &ModelPiece, ctx: &Value) -> Result<StepOut> {
         prompt_sha256: Some(sha256_hex(hashed.as_bytes())),
         model: Some(reply.model),
         cost: reply.cost,
+        assets: vec![],
+    })
+}
+
+// ---------------------------------------------------------------- agent
+//
+// A model that uses tools in a loop. The tools live in an MCP server reached over HTTP, so the app
+// that owns the state (a game, a library) defines what the agent may do, and the Crew runs the loop,
+// keeps the record and counts the cost.
+
+struct Mcp {
+    url: String,
+    token: Option<String>,
+    session: Option<String>,
+    next_id: u64,
+}
+
+impl Mcp {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.next_id += 1;
+        let body = json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params});
+        let mut req = providers::client(120)
+            .post(&self.url)
+            .header("accept", "application/json, text/event-stream")
+            .json(&body);
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        if let Some(s) = &self.session {
+            req = req.header("mcp-session-id", s);
+        }
+        let resp = req.send().with_context(|| format!("calling the tool server for {method}"))?;
+        if let Some(s) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            self.session = Some(s.to_string());
+        }
+        let status = resp.status();
+        let is_sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("text/event-stream"));
+        let text = resp.text()?;
+        if !status.is_success() {
+            bail!("tool server {method} -> HTTP {}: {}", status.as_u16(), truncate(&text, 400));
+        }
+        // A streamable-HTTP server may answer as one SSE event; take the last data line that parses.
+        let j: Value = if is_sse {
+            text.lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+                .last()
+                .context("the tool server sent no data")?
+        } else {
+            serde_json::from_str(&text).with_context(|| format!("tool server {method}: not JSON"))?
+        };
+        if !j["error"].is_null() {
+            bail!("tool server {method}: {}", j["error"]["message"].as_str().unwrap_or("error"));
+        }
+        Ok(j["result"].clone())
+    }
+}
+
+fn agent(eng: &Engine, a: &AgentPiece, ctx: &Value) -> Result<StepOut> {
+    let system = match &a.system {
+        Some(s) => Some(eng.tpl.render(s, ctx)?),
+        None => None,
+    };
+    let prompt = eng.tpl.render(&a.prompt, ctx)?;
+    let url = eng.tpl.render(&a.tools.mcp, ctx)?;
+    let token = match &a.tools.token {
+        Some(t) => Some(eng.tpl.render(t, ctx)?).filter(|t| !t.is_empty()),
+        None => None,
+    };
+    let max = a.max_tokens.unwrap_or(8000);
+    let max_turns = a.max_turns.unwrap_or(12);
+    let started = Instant::now();
+
+    let mut mcp = Mcp { url: url.clone(), token, session: None, next_id: 0 };
+    mcp.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "rust-graph-workflows", "version": env!("CARGO_PKG_VERSION")}}))?;
+    let listed = mcp.call("tools/list", json!({}))?;
+    let mut tools: Vec<Value> = listed["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| a.tools.allow.is_empty() || a.tools.allow.iter().any(|n| t["name"] == n.as_str()))
+        .map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["inputSchema"]}))
+        .collect();
+    if tools.is_empty() {
+        bail!("the tool server at {url} offered no tools");
+    }
+    // The tools and the system prompt are the same every turn: cache them.
+    if let Some(last) = tools.last_mut() {
+        last["cache_control"] = json!({"type": "ephemeral"});
+    }
+
+    let mut messages = vec![json!({"role": "user", "content": prompt})];
+    let mut calls: Vec<Value> = vec![];
+    let mut usd = 0.0;
+    let mut usd_known = true;
+    let mut tokens = 0.0;
+    let mut served: String;
+    let mut text = String::new();
+    let mut turns = 0;
+    loop {
+        if turns >= max_turns {
+            bail!("the agent used all {max_turns} turns without finishing (max_turns); {} tool calls made", calls.len());
+        }
+        turns += 1;
+        let mut body = json!({"model": a.model, "max_tokens": max, "tools": tools, "messages": messages});
+        if let Some(s) = &system {
+            body["system"] = json!([{"type": "text", "text": s, "cache_control": {"type": "ephemeral"}}]);
+        }
+        if let Some(e) = &a.effort {
+            body["output_config"] = json!({"effort": e});
+        }
+        let (j, c) = providers::anthropic_messages(eng.env, &a.model, body)?;
+        served = j["model"].as_str().unwrap_or(&a.model).to_string();
+        match c["usd"].as_f64() {
+            Some(u) => usd += u,
+            None => usd_known = false,
+        }
+        tokens += c["units"].as_f64().unwrap_or(0.0);
+        let content = j["content"].clone();
+        // The assistant turn goes back unchanged, thinking blocks included.
+        messages.push(json!({"role": "assistant", "content": content}));
+        let said: String = content.as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("");
+        if !said.trim().is_empty() {
+            text = said.trim().to_string();
+        }
+        match j["stop_reason"].as_str().unwrap_or("") {
+            "tool_use" => {}
+            "pause_turn" => continue,
+            "max_tokens" => bail!("a model turn was cut off at max_tokens ({max}); raise max_tokens on this piece"),
+            "refusal" => bail!("the model declined: {}", j["stop_details"]),
+            _ => break,
+        }
+        let mut results = vec![];
+        for b in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+            let name = b["name"].as_str().unwrap_or("");
+            let input = b["input"].clone();
+            let (out, is_error) = match mcp.call("tools/call", json!({"name": name, "arguments": input})) {
+                Ok(r) => {
+                    let t: String = r["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+                    (t, r["isError"].as_bool().unwrap_or(false))
+                }
+                Err(e) => (format!("{e:#}"), true),
+            };
+            calls.push(json!({"tool": name, "input": input, "result": truncate(&out, 2000), "error": is_error}));
+            results.push(json!({"type": "tool_result", "tool_use_id": b["id"], "content": out, "is_error": is_error}));
+        }
+        messages.push(json!({"role": "user", "content": results}));
+    }
+
+    let hashed = format!("{}\n---\n{}", system.clone().unwrap_or_default(), prompt);
+    Ok(StepOut {
+        output: json!({"text": text, "model": served, "calls": calls, "turns": turns, "seconds": started.elapsed().as_secs_f64()}),
+        resolved: json!({"provider": a.provider, "model": a.model, "system": system, "prompt": prompt, "max_tokens": max, "effort": a.effort, "tools_from": url, "tools": tools.iter().map(|t| t["name"].clone()).collect::<Vec<_>>()}),
+        prompt_sha256: Some(sha256_hex(hashed.as_bytes())),
+        model: Some(served),
+        cost: cost(usd_known.then_some(usd), Some(tokens), "tokens", true),
         assets: vec![],
     })
 }

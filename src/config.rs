@@ -93,6 +93,38 @@ pub enum PieceKind {
     Script(ScriptPiece),
     /// Pauses the run until a person answers.
     Approval(ApprovalPiece),
+    /// A model that uses tools, in a loop, until it is done. The tools come from an MCP server.
+    Agent(AgentPiece),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPiece {
+    /// Only `anthropic` for now.
+    pub provider: String,
+    pub model: String,
+    pub system: Option<String>,
+    pub prompt: String,
+    /// Per model turn.
+    pub max_tokens: Option<u32>,
+    /// low, medium, high, xhigh, max.
+    pub effort: Option<String>,
+    /// How many model turns before the piece gives up (12 by default).
+    pub max_turns: Option<u32>,
+    pub tools: ToolSource,
+}
+
+/// Where an agent piece's tools come from: an MCP server over HTTP (JSON-RPC: tools/list, tools/call).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolSource {
+    /// The server's URL (a template).
+    pub mcp: String,
+    /// Sent as `Authorization: Bearer <token>` (a template). Never recorded.
+    pub token: Option<String>,
+    /// Only these tools, if given.
+    #[serde(default)]
+    pub allow: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -269,6 +301,11 @@ impl Agent {
                     bail!("model piece '{}': provider must be anthropic or openrouter", p.id);
                 }
             }
+            if let PieceKind::Agent(a) = &p.kind {
+                if a.provider != "anthropic" {
+                    bail!("agent piece '{}': provider must be anthropic", p.id);
+                }
+            }
             if let PieceKind::Script(s) = &p.kind {
                 if s.command.is_empty() {
                     bail!("script piece '{}' has an empty command", p.id);
@@ -351,6 +388,7 @@ impl Agent {
                 PieceKind::Generator(g) => ("generator", g.generator.clone()),
                 PieceKind::Script(s) => ("script", s.command[0].clone()),
                 PieceKind::Approval(_) => ("approval", "wait for review".to_string()),
+                PieceKind::Agent(a) => ("agent", format!("{} with tools", a.model)),
             };
             let label = format!("{}<br/>{}: {}", p.id, kind, mermaid_text(&detail));
             match p.kind {

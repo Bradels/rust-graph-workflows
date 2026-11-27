@@ -29,6 +29,15 @@ fn piece_rows(a: &Agent) -> String {
                     format!("<p class=mute>Prompt</p><pre>{}</pre>", esc(&m.prompt))
                 ),
             ),
+            PieceKind::Agent(m) => (
+                "agent",
+                format!("{} via {} with tools from {}", m.model, m.provider, m.tools.mcp),
+                format!(
+                    "{}<p class=mute>Prompt</p><pre>{}</pre>",
+                    m.system.as_ref().map(|s| format!("<p class=mute>System</p><pre>{}</pre>", esc(s))).unwrap_or_default(),
+                    esc(&m.prompt)
+                ),
+            ),
             PieceKind::Generator(g) => {
                 let params: String = g.params.iter().map(|(k, v)| format!("{k} = {}\n", short(v))).collect();
                 let asset = g.asset.as_ref().map(|s| format!("<p class=mute>Writes library asset</p><pre>id = {}\nkind = {}\nproject = {}</pre>", esc(&s.id), esc(&s.kind), esc(&s.project))).unwrap_or_default();
