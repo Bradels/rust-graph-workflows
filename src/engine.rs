@@ -101,7 +101,7 @@ impl State {
 
 impl<'a> Engine<'a> {
     pub fn new(env: &'a Environment) -> Self {
-        Engine { env, lib: Library::new(&env.library, &env.library_python), tpl: Templates::new() }
+        Engine { env, lib: Library::new(&env.library, &env.library_python, env.library_bucket.as_ref()), tpl: Templates::new() }
     }
 
     pub fn find_agent(&self, name: &str) -> Result<(std::path::PathBuf, Agent, String)> {

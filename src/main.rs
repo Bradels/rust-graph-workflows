@@ -1,6 +1,7 @@
 //! rgw: run agents defined as graphs of pieces in config files.
 
 mod batch;
+mod bucket;
 mod config;
 mod deliver;
 mod engine;
@@ -75,6 +76,11 @@ enum Cmd {
     Batch { file: PathBuf },
     /// Apply answers given on review forms.
     Reviews,
+    /// Sync this machine's library folder with the library bucket: pull or push.
+    Library {
+        #[command(subcommand)]
+        action: LibraryAction,
+    },
     /// List the generators a generator piece can use.
     Generators,
     /// Speak MCP over stdio (for Claude Code).
@@ -84,6 +90,15 @@ enum Cmd {
         #[arg(long)]
         port: Option<u16>,
     },
+}
+
+#[derive(Subcommand)]
+enum LibraryAction {
+    /// Bring the bucket's records, keys, stories and tools into this folder. Stored files come
+    /// down only when used. Local edits that were never pushed are kept and reported.
+    Pull,
+    /// Send this folder's new and changed files up. Stored files are only ever added.
+    Push,
 }
 
 fn print(v: &Value) {
@@ -131,6 +146,7 @@ fn real_main() -> Result<()> {
                 "environment": env.name, "file": env.file.display().to_string(),
                 "agents": report, "keys": keys,
                 "library": env.library.display().to_string(),
+                "library_bucket": eng.lib.bucket_check(),
                 "library_check": eng.lib.check(&[]).unwrap_or_else(|e| json!(format!("{e:#}"))),
                 "runs_dir": env.runs_dir.display().to_string(),
                 "deliver_targets": env.deliver.iter().map(|(k, (p, _))| json!({"name": k, "path": p.display().to_string()})).collect::<Vec<_>>(),
@@ -161,6 +177,10 @@ fn real_main() -> Result<()> {
         Cmd::Deliver { asset, target, name } => print(&deliver::deliver(&eng, &asset, &target, name.as_deref())?),
         Cmd::Batch { file } => print(&batch::run(&eng, &std::fs::read_to_string(&file)?)?),
         Cmd::Reviews => print(&json!({"applied": review::poll(&eng)?})),
+        Cmd::Library { action } => print(&match action {
+            LibraryAction::Pull => eng.lib.pull()?,
+            LibraryAction::Push => eng.lib.push()?,
+        }),
         Cmd::Mcp => mcp::stdio(&env)?,
         Cmd::Serve { port } => serve::run(env.clone(), port)?,
         Cmd::Generators => unreachable!(),

@@ -127,6 +127,34 @@ Generators write into an asset library folder, and never overwrite or delete any
 <library>/tools/library.py                 optional: `check` after writing, `build` after a run
 ```
 
+### In a bucket
+
+With a `[library_bucket]` table in the environment, the library lives in an S3 bucket, and the
+folder named by `library` becomes this machine's working copy. Every machine that points at the
+same bucket shares one library: an asset generated anywhere lands in the bucket.
+
+```toml
+[library_bucket]
+name = "my-library-bucket"
+prefix = "library"          # the bucket's library/ mirrors the library folder exactly
+region = "ap-southeast-2"   # optional
+# profile = "work"          # optional; otherwise AWS's usual chain: env, `aws login`, SSO, EC2 role
+```
+
+- Generators write the file and then the record to the bucket, both under conditions: a version's
+  file is written only if nothing is there yet, and the record only if it is unchanged since it
+  was read. Two machines writing the same asset at once both keep their versions. Then both are
+  copied into the working copy, so reviews and delivery work as before.
+- Reading a version downloads its file into the working copy if it isn't there, and checks its
+  sha256 against the record.
+- The tag vocabulary is read from the bucket, so every machine uses the same words.
+- `rgw library pull` brings records, keys and documents down (stored files come down when used).
+  `rgw library push` sends new and changed files up; stored files are only ever added.
+  `.well-sync.json` in the folder remembers what was last synced, so an edit that has not been
+  synced is never overwritten: it is reported as a conflict instead.
+- Credentials are never written anywhere. Give the bucket versioning, and deny deleting old
+  versions in its policy, to make "never delete" hold at the bucket too.
+
 A new attempt at the same thing is a new version of the same id. Each version records its
 provider, model, full request (never a key), inputs, `sha256`, `bytes` and cost. The record is the
 asset's history and its feedback. This tool edits only records whose `origin.tool` names it.
@@ -137,7 +165,8 @@ into a named target folder. Generating never delivers anything.
 ## Using it
 
 - **CLI:** `run`, `resume <run> approve|edit|retry|stop --text ... --pick v2`, `rerun <run>` (run a
-  failed step again), `status [--waiting]`, `deliver`, `batch <file>`, `agents`, `check`.
+  failed step again), `status [--waiting]`, `deliver`, `batch <file>`, `agents`, `check`,
+  `library pull|push`.
 - **Claude Code (MCP over stdio):**
   `claude mcp add --scope user graph-workflows --env RGW_ENV=<path to environment.toml> -- rgw mcp`.
   Each agent becomes a tool. The other tools are `status`, `resume`, `rerun`, `deliver`, `batch`

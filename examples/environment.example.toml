@@ -10,6 +10,11 @@ asked_by = "owner"
 
 key_files = ["../secrets/keys.env"]   # KEY=value lines; values are never written anywhere
 
+# [library_bucket]                # optional: the library lives in S3, shared by every machine
+# name = "my-library-bucket"      # the folder above becomes this machine's working copy
+# prefix = "library"
+# region = "ap-southeast-2"
+
 [keys]                            # role = key name; only these are loaded
 anthropic = "ANTHROPIC_API_KEY"
 openrouter = "OPENROUTER_API_KEY"

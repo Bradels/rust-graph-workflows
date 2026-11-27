@@ -19,6 +19,9 @@ struct EnvFile {
     #[serde(default = "default_runs")]
     runs_dir: String,
     library: String,
+    /// Optional: an S3 bucket that holds the library, so every machine shares it.
+    #[serde(default)]
+    library_bucket: Option<LibraryBucket>,
     #[serde(default)]
     library_python: Option<String>,
     /// Who asks for things and answers reviews, for library records.
@@ -54,6 +57,25 @@ struct EnvFile {
     /// Review from a phone through a folder-based form server: a form per paused run.
     #[serde(default)]
     review: Option<ReviewFile>,
+}
+
+/// The library in an S3 bucket. The bucket's `<prefix>/` mirrors the library folder, and the
+/// folder named by `library` becomes this machine's working copy of it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryBucket {
+    pub name: String,
+    #[serde(default = "default_prefix")]
+    pub prefix: String,
+    /// The bucket's region; otherwise AWS's usual settings decide.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// A named AWS profile; otherwise AWS's usual credential chain (env, login, SSO, EC2 role).
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+fn default_prefix() -> String {
+    "library".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,6 +165,7 @@ pub struct Environment {
     pub agents_dir: PathBuf,
     pub runs_dir: PathBuf,
     pub library: PathBuf,
+    pub library_bucket: Option<LibraryBucket>,
     pub library_python: String,
     pub asked_by: String,
     pub vars: Map<String, Value>,
@@ -206,6 +229,10 @@ impl Environment {
             agents_dir: rel(&f.agents_dir),
             runs_dir: rel(&f.runs_dir),
             library: rel(&f.library),
+            library_bucket: f.library_bucket.map(|mut b| {
+                b.prefix = b.prefix.trim_matches('/').to_string();
+                b
+            }),
             library_python: f.library_python.unwrap_or_else(|| "python".into()),
             asked_by: f.asked_by,
             vars,

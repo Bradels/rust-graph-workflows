@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+aws-config = { version = "1.13.4", features = ["behavior-version-latest", "credentials-login"] }
+aws-sdk-s3 = "1.162.0"
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
