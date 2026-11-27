@@ -340,7 +340,7 @@ impl Agent {
         } else {
             for e in self.edges_from(START) {
                 match &e.when {
-                    Some(c) => s.push_str(&format!("    start((start)) -- \"{}\" --> {}\n", c.replace('"', "'"), e.to)),
+                    Some(c) => s.push_str(&format!("    start((start)) -- \"{}\" --> {}\n", mermaid_text(&c), e.to)),
                     None => s.push_str(&format!("    start((start)) --> {}\n", e.to)),
                 }
             }
@@ -352,7 +352,7 @@ impl Agent {
                 PieceKind::Script(s) => ("script", s.command[0].clone()),
                 PieceKind::Approval(_) => ("approval", "wait for review".to_string()),
             };
-            let label = format!("{}<br/><small>{}: {}</small>", p.id, kind, detail);
+            let label = format!("{}<br/>{}: {}", p.id, kind, mermaid_text(&detail));
             match p.kind {
                 PieceKind::Approval(_) => s.push_str(&format!("    {}{{{{\"{}\"}}}}\n", p.id, label)),
                 _ => s.push_str(&format!("    {}[\"{}\"]\n", p.id, label)),
@@ -366,7 +366,7 @@ impl Agent {
                 let to = if e.to == END { has_end = true; "done" } else { e.to.as_str() };
                 let cond = e.on.clone().or_else(|| e.when.clone());
                 match cond {
-                    Some(c) => s.push_str(&format!("    {} -- \"{}\" --> {}\n", p.id, c.replace('"', "'"), to)),
+                    Some(c) => s.push_str(&format!("    {} -- \"{}\" --> {}\n", p.id, mermaid_text(&c), to)),
                     None => s.push_str(&format!("    {} --> {}\n", p.id, to)),
                 }
             }
@@ -380,6 +380,11 @@ impl Agent {
         }
         s
     }
+}
+
+/// Text safe inside a quoted Mermaid label.
+fn mermaid_text(s: &str) -> String {
+    s.replace('"', "'").replace('<', "#lt;").replace('>', "#gt;")
 }
 
 fn coerce(v: &Value, ty: &str) -> Result<Value> {

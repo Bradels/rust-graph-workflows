@@ -14,6 +14,7 @@ mod review;
 mod serve;
 mod template;
 mod util;
+mod view;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

@@ -54,6 +54,11 @@ pub fn run(env: Environment, port: Option<u16>) -> anyhow::Result<()> {
         });
 
         let app = Router::new()
+            .route("/", get(|State(env): State<Shared>| async move {
+                let e = env.clone();
+                let html = tokio::task::spawn_blocking(move || crate::view::page(&e)).await.unwrap_or_default();
+                axum::response::Html(html)
+            }))
             .route("/health", get(|| async { Json(json!({"ok": true, "tool": crate::library::tool_string()})) }))
             .route("/agents", get(|State(env): State<Shared>| async move { blocking(env, |e| crate::mcp::agents(e, None)).await }))
             .route("/agents/{name}", get(|State(env): State<Shared>, Path(name): Path<String>| async move {
