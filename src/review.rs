@@ -50,6 +50,11 @@ pub fn publish(env: &Environment, st: &State) -> Result<()> {
         if let Some(c) = item["credit"].as_str() {
             intro.push_str(&format!("  - credit: {c}\n"));
         }
+        // Pictures and sounds show on the form itself (RIDGE draws ![..](..) as an image or audio player).
+        let lower = name.to_ascii_lowercase();
+        if [".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp3", ".wav", ".ogg", ".m4a", ".flac"].iter().any(|e| lower.ends_with(e)) {
+            intro.push_str(&format!("\n![{asset}](/downloads/{name})\n\n"));
+        }
         options.push(asset.to_string());
     }
     intro.push_str(&format!("\nRun `{}`, agent {} {}.", st.run_id, st.agent.name, st.agent.version));
