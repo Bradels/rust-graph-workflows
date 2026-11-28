@@ -45,6 +45,27 @@ pub fn cost(usd: Option<f64>, units: Option<f64>, unit: &str, estimated: bool) -
     json!({"usd": usd, "units": units, "unit": unit, "estimated": estimated})
 }
 
+/// A call that failed after it was paid for (cut off at max_tokens, declined, a reply that was not
+/// the JSON asked for). The engine still counts `cost` against the run and its budget.
+#[derive(Debug)]
+pub struct SpentError {
+    pub cost: Value,
+    pub message: String,
+}
+
+impl std::fmt::Display for SpentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SpentError {}
+
+/// The cost an error carries, if the call it came from was paid for.
+pub fn spent(e: &anyhow::Error) -> Option<Value> {
+    e.chain().find_map(|c| c.downcast_ref::<SpentError>()).map(|s| s.cost.clone())
+}
+
 // ---------------------------------------------------------------- calls at once, and retries
 
 struct Gate {
@@ -218,8 +239,11 @@ pub fn anthropic(env: &Environment, r: &TextRequest) -> Result<TextReply> {
         body["output_config"] = Value::Object(oc);
     }
     let j = post_anthropic(env, r.model, body, r.timeout_secs)?;
+    let served = j["model"].as_str().unwrap_or(r.model).to_string();
+    let usage = j["usage"].clone();
+    let (usd, tokens) = anthropic_usd(env, &served, r.model, &usage);
     if j["stop_reason"] == "refusal" {
-        bail!("the model declined: {}", j["stop_details"]);
+        return Err(SpentError { cost: cost(usd, Some(tokens), "tokens", true), message: format!("the model declined: {}", j["stop_details"]) }.into());
     }
     let out: String = j["content"]
         .as_array()
@@ -230,11 +254,12 @@ pub fn anthropic(env: &Environment, r: &TextRequest) -> Result<TextReply> {
         .collect::<Vec<_>>()
         .join("");
     if j["stop_reason"] == "max_tokens" {
-        bail!("the reply was cut off at max_tokens ({}); raise max_tokens on this piece", r.max_tokens);
+        return Err(SpentError {
+            cost: cost(usd, Some(tokens), "tokens", true),
+            message: format!("the reply was cut off at max_tokens ({}); raise max_tokens on this piece", r.max_tokens),
+        }
+        .into());
     }
-    let served = j["model"].as_str().unwrap_or(r.model).to_string();
-    let usage = j["usage"].clone();
-    let (usd, tokens) = anthropic_usd(env, &served, r.model, &usage);
     Ok(TextReply { text: out, model: served, cost: cost(usd, Some(tokens), "tokens", true), usage, structured: None })
 }
 

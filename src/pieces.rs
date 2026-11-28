@@ -66,7 +66,11 @@ fn model(eng: &Engine, m: &ModelPiece, ctx: &Value) -> Result<StepOut> {
                 output["json_error"] = json!(format!("{e:#}"));
             }
             Err(e) => {
-                return Err(e).with_context(|| format!("the model was asked for JSON but replied: {}", truncate(&reply.text, 400)));
+                return Err(providers::SpentError {
+                    cost: reply.cost.clone(),
+                    message: format!("the model was asked for JSON but replied: {} ({e:#})", truncate(&reply.text, 400)),
+                }
+                .into());
             }
         }
     }

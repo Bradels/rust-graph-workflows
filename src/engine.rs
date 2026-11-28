@@ -550,10 +550,21 @@ impl<'a> Engine<'a> {
                 }
                 Err(e) => {
                     let msg = self.env.scrub(&format!("{e:#}"));
+                    // A call that failed after it was paid for still counts.
+                    let cost = match crate::providers::spent(&e) {
+                        Some(c) => {
+                            st.add_cost(&c);
+                            if let Some(u) = c["usd"].as_f64() {
+                                st.budget.add(u);
+                            }
+                            c
+                        }
+                        None => json!({"usd": null, "unit": "none"}),
+                    };
                     log.append(json!({
                         "type": "step", "seq": st.seq, "piece": id, "kind": kind_name(&piece.kind),
                         "visit": visit, "duration_ms": ms, "error": msg, "output": null,
-                        "cost": {"usd": null, "unit": "none"}, "assets": [], "next": null,
+                        "cost": cost, "assets": [], "next": null,
                     }))?;
                     return self.finish(log, st, "failed", Some(format!("piece '{id}': {msg}")));
                 }
