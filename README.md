@@ -101,7 +101,8 @@ to = "speak"                       # a loop
 `anthropic` and `claude-code`; `response_format` on `openrouter`). `on_bad_json = "null"` records a
 reply that isn't the JSON asked for (`json` is null, `json_error` says why) instead of failing the
 run, so a map can count it. The system prompt is cached on `anthropic` (`cache = false` to stop).
-`timeout_secs` (600 by default).
+`timeout_secs` (600 by default). `model` and `effort` are templates too, so a run's inputs can
+choose them.
 
 **The `claude-code` provider** runs the local `claude` program in print mode, on its own login (a
 subscription or a key): no tools, no session saved, and by default none of the machine's

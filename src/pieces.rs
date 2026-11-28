@@ -36,12 +36,18 @@ fn model(eng: &Engine, m: &ModelPiece, ctx: &Value) -> Result<StepOut> {
         None => None,
     };
     let max = m.max_tokens.unwrap_or(4000);
+    // The model and effort may come from the run's inputs.
+    let model_id = eng.tpl.render(&m.model, ctx)?;
+    let effort = match &m.effort {
+        Some(e) => Some(eng.tpl.render(e, ctx)?).filter(|e| !e.trim().is_empty()),
+        None => None,
+    };
     let req = providers::TextRequest {
-        model: &m.model,
+        model: &model_id,
         system: system.as_deref(),
         prompt: &prompt,
         max_tokens: max,
-        effort: m.effort.as_deref(),
+        effort: effort.as_deref(),
         schema: schema.as_ref(),
         cache: m.cache,
         timeout_secs: m.timeout_secs.unwrap_or(600),
@@ -67,7 +73,7 @@ fn model(eng: &Engine, m: &ModelPiece, ctx: &Value) -> Result<StepOut> {
     let hashed = format!("{}\n---\n{}", system.clone().unwrap_or_default(), prompt);
     Ok(StepOut {
         output,
-        resolved: json!({"provider": m.provider, "model": m.model, "system": system, "prompt": prompt, "schema": schema, "max_tokens": max, "effort": m.effort, "usage": reply.usage}),
+        resolved: json!({"provider": m.provider, "model": model_id, "system": system, "prompt": prompt, "schema": schema, "max_tokens": max, "effort": effort, "usage": reply.usage}),
         prompt_sha256: Some(sha256_hex(hashed.as_bytes())),
         model: Some(reply.model),
         cost: reply.cost,
