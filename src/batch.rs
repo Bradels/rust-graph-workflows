@@ -46,7 +46,10 @@ fn infer_inputs(eng: &Engine, agent: &str, text: &str) -> Result<Map<String, Val
         "Turn one line of a prep list into the inputs for the agent '{agent}' ({}).\n\nInput schema:\n{schema}\n\nShared values (use these for project words and naming):\n{vars}\n\nThe line:\n{text}\n\nAsset ids are lowercase words joined by hyphens, starting with the project word. Reply with only a JSON object of inputs.",
         a.description
     );
-    let r = crate::providers::text(eng.env, &bm.provider, &bm.model, None, &prompt, 2000, Some("low"))?;
+    let mut req = crate::providers::TextRequest::new(&bm.model, None, &prompt);
+    req.max_tokens = 2000;
+    req.effort = Some("low");
+    let r = crate::providers::text(eng.env, &bm.provider, &req)?;
     match parse_json_reply(&r.text)? {
         Value::Object(m) => Ok(m),
         _ => bail!("the model did not return an object"),

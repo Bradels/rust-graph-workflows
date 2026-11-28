@@ -148,18 +148,29 @@ fn real_main() -> Result<()> {
             }
         }
         Cmd::Check => {
-            let agents = config::load_all(&env.agents_dir)?;
+            let (agents, broken) = config::load_lenient(&env.agents_dir)?;
+            let names: Vec<&str> = agents.iter().map(|(_, a)| a.name.as_str()).collect();
             let mut report = vec![];
             for (p, a) in &agents {
-                report.push(json!({"agent": a.name, "version": a.version, "file": p.display().to_string()}));
+                // Agents that map and call pieces run must exist.
+                let missing: Vec<String> = a.pieces.iter().filter_map(|pc| match &pc.kind {
+                    config::PieceKind::Map(m) if !names.contains(&m.agent.as_str()) => Some(format!("{} runs '{}', which is not loaded", pc.id, m.agent)),
+                    config::PieceKind::Call(c) if !names.contains(&c.agent.as_str()) => Some(format!("{} runs '{}', which is not loaded", pc.id, c.agent)),
+                    _ => None,
+                }).collect();
+                report.push(json!({"agent": a.name, "version": a.version, "file": p.display().to_string(), "problems": missing}));
             }
+            let broken: Vec<Value> = broken.iter().map(|(p, e)| json!({"file": p.display().to_string(), "error": e})).collect();
             let keys: Vec<Value> = ["anthropic", "openrouter", "elevenlabs", "openai", "freesound"]
                 .iter()
                 .map(|k| json!({"role": k, "loaded": env.has_key(k)}))
                 .collect();
             print(&json!({
                 "environment": env.name, "file": env.file.display().to_string(),
-                "agents": report, "keys": keys,
+                "agents": report, "broken_configs": broken, "keys": keys,
+                "claude_code": env.claude_code.program(),
+                "concurrent": env.limits.concurrent,
+                "budget": {"run_usd": env.limits.run_usd, "max_budget_usd": env.limits.max_budget_usd},
                 "library": env.library.display().to_string(),
                 "library_bucket": eng.lib.bucket_check(),
                 "library_check": eng.lib.check(&[]).unwrap_or_else(|e| json!(format!("{e:#}"))),

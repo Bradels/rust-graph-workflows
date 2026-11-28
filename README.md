@@ -6,7 +6,8 @@ each agent shows up as a tool.
 
 Three words:
 
-- A **piece** is one step: a model call, a generator, a script, or an approval.
+- A **piece** is one step: a model call, a generator, a script, an approval, a file, or a run of
+  another agent (once, or for each item of a list).
 - An **agent** is a config file that wires pieces together. It has a version and a changelog.
 - An **environment** is the keys, tools and data an agent runs with, and which agents are loaded.
 
@@ -71,20 +72,65 @@ to = "speak"                       # a loop
   with neither always matches. An edge back to an earlier piece makes a loop. `to = "end"`, or no
   matching edge, finishes the run. Edges `from = "start"` pick the first piece by condition.
   Each piece may run `max_visits` times (6 by default).
-- **Templates** use Jinja syntax. They can read `inputs`, `steps.<piece>` (each piece's output),
-  `vars` (from the environment) and `run`. A string that is exactly one `{{ expression }}` keeps
-  its type, so a number stays a number.
+- **Templates** use Jinja syntax. They can read `inputs`, `steps.<piece>` (each piece's latest
+  output), `history.<piece>` (every visit's output, oldest first, for pieces in a loop), `visits`,
+  `vars` (from the environment) and `run` (`id`, `usd` for this run, `spent_usd` and `budget_usd`
+  for it and every run it started, `depth`). A string that is exactly one `{{ expression }}` keeps
+  its type, so a number stays a number. `fromjson` turns text holding JSON into a value.
+- **Inputs** are `string`, `number`, `integer`, `boolean`, `array`, `object` or `any`. Arrays and
+  objects can be given as JSON text on the command line.
 - **Outputs.** `[outputs]` maps names to templates. The finished run returns them.
+- **Budget.** `budget_usd = 25` at the top of a config lets a run of that agent, with every run it
+  starts, spend up to that much (known USD), if the environment's `limits.max_budget_usd` allows
+  it. Without it, `limits.run_usd` applies to the whole tree.
 
 ## Pieces
 
 | kind | does | output |
 |---|---|---|
-| `model` | a text model through `anthropic` or `openrouter`, chosen per piece; `json = true` parses the reply | `text`, `json`, `model` |
+| `model` | a text model through `anthropic`, `openrouter` or `claude-code`, chosen per piece; `json = true` parses the reply, `schema` asks for structured output | `text`, `json`, `json_error`, `model` |
 | `generator` | makes or fetches an asset and writes it into the library | `asset` (`id@vN`), `assets`, `file`, `sha256`, ... |
-| `script` | runs a command (arguments are templates) | `stdout`, `stderr`, `code` |
+| `script` | runs a command (arguments are templates; `stdin` sends data; `json = true` parses what it prints) | `stdout`, `stderr`, `code`, `json` |
 | `approval` | pauses until a person answers `approve`, `edit`, `retry` or `stop` | `decision`, `text`, `pick`, `asset` |
 | `agent` | a model that uses tools in a loop until it's done; the tools come from an app's MCP server over HTTP | `text`, `calls`, `turns`, `seconds`, `model` |
+| `call` | runs another agent once | `run_id`, `outputs` |
+| `map` | runs another agent once for each item of a list, several at a time, and collects what they return | `outputs` (in order), `runs`, `count`, `done`, `failed`, `not_run`, `seconds` |
+| `file` | reads, writes or appends a file as `text`, `json` or `jsonl` | read: `text` or `json`, `exists`, `sha256`; write: `path`, `bytes`, `sha256` |
+
+**Model pieces.** `schema = { ... }` is a JSON schema the reply must follow (structured output on
+`anthropic` and `claude-code`; `response_format` on `openrouter`). `on_bad_json = "null"` records a
+reply that isn't the JSON asked for (`json` is null, `json_error` says why) instead of failing the
+run, so a map can count it. The system prompt is cached on `anthropic` (`cache = false` to stop).
+`timeout_secs` (600 by default).
+
+**The `claude-code` provider** runs the local `claude` program in print mode, on its own login (a
+subscription or a key): no tools, no session saved, and by default none of the machine's
+customisations (`--safe-mode`), started in a quiet temporary folder. The system prompt goes in a
+file and the prompt on standard input, so neither is limited by the command line. The cost it
+reports is the list price of the tokens used, so budgets count it like an API call. Set the
+program with `[claude_code] command = "..."` in the environment.
+
+**Map and call pieces** start runs of other agents. Each child is a run with its own record that
+names its parent (`parent`, `parent_piece`, `parent_index`); `rgw status` lists only the parents.
+Children share the parent's budget: once it is spent, no more children start, and the map says
+how many did not run.
+
+```toml
+[[pieces]]
+id = "score"
+kind = "map"
+agent = "score-one"                 # the agent each item runs through
+over = "steps.load.json.items"      # an expression for the list
+concurrency = 6                     # at most this many at once (4 by default)
+on_error = "keep"                   # a failed child is recorded and the rest go on; or "fail"
+[pieces.inputs]
+item = "{{ item }}"                 # templates also read `item` and `index`
+prompt = "{{ steps.propose.text }}"
+```
+
+**File pieces** take paths relative to the environment file's folder. `write` writes beside the
+file and renames, so a reader never sees half a file; `append` with `jsonl` adds one line per
+value (or per item of a list). `missing = "null"` reads a file that isn't there as nothing.
 
 Generators (`rgw generators` lists their parameters):
 
@@ -136,6 +182,9 @@ The environment's `runs_dir` holds:
   are recorded too.
 - `configs/<sha256>.toml`: the exact config text each run used. A paused run resumes on the
   config it started with, even if the file has changed since.
+- `blobs/<sha256>.txt`: any text of 8 KB or more in a record (a long prompt, a big input) is kept
+  here once and recorded as `{"$blob": sha256, "bytes": n}`. Many runs that share a long prompt
+  store it once; reading a record puts the text back.
 - `deliveries.jsonl` and `elevenlabs-ledger.jsonl`.
 
 Each run reports its cost when it finishes or pauses: known USD plus ElevenLabs characters. If a
@@ -231,6 +280,16 @@ into a named target folder. Generating never delivers anything.
 - `limits.elevenlabs_budget_characters` with `limits.elevenlabs_budget_since` stops ElevenLabs
   calls once that many characters have been used since that time. The count comes from
   ElevenLabs' own usage statistics, which cover speech, sound effects, music and voice design.
-- `limits.run_usd` stops a run once it has spent that much in known USD.
+- `limits.run_usd` stops a run, with every run it started, once they have spent that much in known
+  USD. `limits.max_budget_usd` is the most an agent's own `budget_usd` may ask for.
+- `limits.concurrent = { claude-code = 4, anthropic = 8 }` allows at most that many calls at once
+  to a provider, across every run in the process.
+- `[retry]` (`attempts = 4`, `base_secs = 2`, `max_secs = 60`): a model call that meets a rate
+  limit, an overload, a server error or a dropped connection is tried again, waiting longer each
+  time (the provider's own `retry-after` wins).
+- `[prices."<model>"]` takes `input_per_mtok` and `output_per_mtok`, and optionally
+  `cache_read_per_mtok` and a dearer long-prompt tier: `above_tokens`, `input_per_mtok_above`,
+  `output_per_mtok_above`.
+- An agent config that fails to load is reported by `rgw check` and leaves the others working.
 - Keys are read only from the files the environment names. Key values are removed from any error
   text before it is shown or recorded.

@@ -13,7 +13,7 @@ const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11
 
 fn tools(env: &Environment) -> Result<Vec<Value>> {
     let mut out = vec![];
-    for (_, a) in crate::config::load_all(&env.agents_dir)? {
+    for (_, a) in crate::config::load_lenient(&env.agents_dir)?.0 {
         if BUILT_IN.contains(&a.name.as_str()) {
             continue;
         }
@@ -91,7 +91,7 @@ pub fn call(env: &Environment, name: &str, args: &Value) -> Result<Value> {
 }
 
 pub fn agents(env: &Environment, name: Option<&str>) -> Result<Value> {
-    let all = crate::config::load_all(&env.agents_dir)?;
+    let all = crate::config::load_lenient(&env.agents_dir)?.0;
     if let Some(n) = name {
         let (path, a) = all.iter().find(|(_, a)| a.name == n).ok_or_else(|| anyhow::anyhow!("no agent '{n}'"))?;
         return Ok(json!({"name": a.name, "version": a.version, "file": path.display().to_string(),

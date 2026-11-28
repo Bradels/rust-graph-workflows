@@ -57,6 +57,63 @@ struct EnvFile {
     /// Review from a phone through a folder-based form server: a form per paused run.
     #[serde(default)]
     review: Option<ReviewFile>,
+    /// Trying a model call again after a rate limit, an overload or a dropped connection.
+    #[serde(default)]
+    retry: Retry,
+    /// The `claude-code` provider: the local `claude` program, on its own login.
+    #[serde(default)]
+    claude_code: ClaudeCode,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retry {
+    /// Tries in all, the first included (4 by default; 1 means never try again).
+    #[serde(default = "default_attempts")]
+    pub attempts: u32,
+    /// The first wait; each later wait doubles, up to `max_secs`. A provider's own retry-after wins.
+    #[serde(default = "default_base_secs")]
+    pub base_secs: f64,
+    #[serde(default = "default_max_secs")]
+    pub max_secs: f64,
+}
+impl Default for Retry {
+    fn default() -> Self {
+        Retry { attempts: default_attempts(), base_secs: default_base_secs(), max_secs: default_max_secs() }
+    }
+}
+fn default_attempts() -> u32 {
+    4
+}
+fn default_base_secs() -> f64 {
+    2.0
+}
+fn default_max_secs() -> f64 {
+    60.0
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeCode {
+    /// The program (default `claude.cmd` on Windows, `claude` elsewhere).
+    pub command: Option<String>,
+    /// More arguments for every call.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Start it with every customisation off (CLAUDE.md, skills, plugins, hooks, MCP servers), so
+    /// the call sees only the piece's own prompt. On by default.
+    #[serde(default = "yes")]
+    pub safe_mode: bool,
+}
+impl Default for ClaudeCode {
+    fn default() -> Self {
+        ClaudeCode { command: None, extra_args: vec![], safe_mode: true }
+    }
+}
+impl ClaudeCode {
+    pub fn program(&self) -> String {
+        self.command.clone().unwrap_or_else(|| if cfg!(windows) { "claude.cmd".into() } else { "claude".into() })
+    }
 }
 
 /// The library in an S3 bucket. The bucket's `<prefix>/` mirrors the library folder, and the
@@ -102,8 +159,33 @@ pub struct Limits {
     pub elevenlabs_budget_since: Option<String>,
     /// Also refuse once the account's own count for the period reaches this.
     pub elevenlabs_stop_at_characters: Option<u64>,
-    /// Refuse to start a model or generator call once a run has spent this much (known USD).
+    /// Refuse to start a model or generator call once a run, with every run it starts, has spent
+    /// this much (known USD).
     pub run_usd: Option<f64>,
+    /// The most an agent's own `budget_usd` may ask for. Without it, an agent cannot go above run_usd.
+    pub max_budget_usd: Option<f64>,
+    /// At most this many calls at once to a provider, across every run in this process,
+    /// e.g. `concurrent = { claude-code = 4, anthropic = 8 }`.
+    #[serde(default)]
+    pub concurrent: BTreeMap<String, usize>,
+}
+
+impl Limits {
+    /// The budget for a run tree of an agent that asks for `wanted`.
+    pub fn budget_for(&self, wanted: Option<f64>) -> Result<Option<f64>> {
+        match wanted {
+            None => Ok(self.run_usd),
+            Some(w) => {
+                let ceiling = self.max_budget_usd.or(self.run_usd);
+                match ceiling {
+                    Some(c) if w > c + 1e-9 => bail!(
+                        "the agent asks for a budget of ${w}, above this environment's limit of ${c} (limits.max_budget_usd)"
+                    ),
+                    _ => Ok(Some(w)),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -111,6 +193,27 @@ pub struct Limits {
 pub struct Price {
     pub input_per_mtok: f64,
     pub output_per_mtok: f64,
+    /// Cache reads; 0.1 × input when not given. Cache writes are 1.25 × input.
+    pub cache_read_per_mtok: Option<f64>,
+    /// A dearer tier for long prompts: above this many prompt tokens (cache included), these prices.
+    pub above_tokens: Option<f64>,
+    pub input_per_mtok_above: Option<f64>,
+    pub output_per_mtok_above: Option<f64>,
+}
+
+impl Price {
+    /// USD for one call's tokens.
+    pub fn usd(&self, input: f64, cache_write: f64, cache_read: f64, output: f64) -> f64 {
+        let prompt = input + cache_write + cache_read;
+        let long = self.above_tokens.is_some_and(|a| prompt > a);
+        let inp = if long { self.input_per_mtok_above.unwrap_or(self.input_per_mtok) } else { self.input_per_mtok };
+        let out = if long { self.output_per_mtok_above.unwrap_or(self.output_per_mtok) } else { self.output_per_mtok };
+        let read = match self.cache_read_per_mtok {
+            Some(r) if !long => r,
+            _ => inp * 0.1,
+        };
+        (input * inp + cache_write * inp * 1.25 + cache_read * read + output * out) / 1e6
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,6 +279,8 @@ pub struct Environment {
     pub serve: Serve,
     pub batch_model: Option<BatchModel>,
     pub review: Option<Review>,
+    pub retry: Retry,
+    pub claude_code: ClaudeCode,
     keys: BTreeMap<String, String>,
 }
 
@@ -243,6 +348,8 @@ impl Environment {
             serve: f.serve,
             batch_model: f.batch_model,
             review: f.review.map(|r| Review { forms_data: rel(&r.forms_data), base_url: r.base_url.trim_end_matches('/').to_string() }),
+            retry: f.retry,
+            claude_code: f.claude_code,
             keys,
             dir,
             file,
@@ -272,6 +379,12 @@ impl Environment {
                 self.file.display()
             ),
         }
+    }
+
+    /// A path from a config: relative to the environment file's folder unless absolute.
+    pub fn path(&self, p: &str) -> PathBuf {
+        let p = PathBuf::from(if cfg!(windows) { p.replace('/', "\\") } else { p.to_string() });
+        if p.is_absolute() { p } else { self.dir.join(p) }
     }
 
     pub fn has_key(&self, role: &str) -> bool {

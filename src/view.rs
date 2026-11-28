@@ -44,6 +44,13 @@ fn piece_rows(a: &Agent) -> String {
                 ("generator", g.generator.clone(), format!("{asset}<p class=mute>Params</p><pre>{}</pre>", esc(&params)))
             }
             PieceKind::Script(s) => ("script", s.command.join(" "), String::new()),
+            PieceKind::Call(c) => ("call", format!("runs {}", c.agent), String::new()),
+            PieceKind::Map(m) => (
+                "map",
+                format!("runs {} for each of {}, {} at a time", m.agent, m.over, m.concurrency.unwrap_or(4)),
+                String::new(),
+            ),
+            PieceKind::File(f) => ("file", format!("{} {} ({})", f.action, f.path, f.format), String::new()),
             PieceKind::Approval(r) => (
                 "approval",
                 format!("reviews {}", r.review.list().join(", ")),
@@ -60,7 +67,7 @@ fn piece_rows(a: &Agent) -> String {
 }
 
 pub fn page(env: &Environment) -> String {
-    let agents = match crate::config::load_all(&env.agents_dir) {
+    let agents = match crate::config::load_lenient(&env.agents_dir).map(|(a, _)| a) {
         Ok(a) => a,
         Err(e) => return format!("<!doctype html><meta charset=utf-8><p>Could not load the agents: {}</p>", esc(&format!("{e:#}"))),
     };

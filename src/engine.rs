@@ -9,6 +9,7 @@ use crate::util::{new_run_id, sha256_hex};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub struct Engine<'a> {
@@ -16,6 +17,47 @@ pub struct Engine<'a> {
     pub lib: Library,
     pub tpl: Templates,
 }
+
+/// What a run and every run it starts (map and call pieces) may spend together, and have spent.
+#[derive(Debug, Default)]
+pub struct Budget {
+    pub limit: Option<f64>,
+    spent: Mutex<f64>,
+}
+
+impl Budget {
+    pub fn new(limit: Option<f64>, spent: f64) -> Arc<Budget> {
+        Arc::new(Budget { limit, spent: Mutex::new(spent) })
+    }
+    pub fn add(&self, usd: f64) {
+        *self.spent.lock().unwrap() += usd;
+    }
+    pub fn spent(&self) -> f64 {
+        *self.spent.lock().unwrap()
+    }
+    pub fn reached(&self) -> Option<String> {
+        let spent = self.spent();
+        match self.limit {
+            Some(l) if spent >= l => Some(format!(
+                "budget reached: ${spent:.4} spent by this run and the runs it started, limit ${l} (the agent's budget_usd, or limits.run_usd)"
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// A run started by a map or call piece of another run.
+#[derive(Debug, Clone)]
+pub struct Parent {
+    pub run_id: String,
+    pub piece: String,
+    pub index: usize,
+    pub budget: Arc<Budget>,
+    pub depth: u32,
+}
+
+/// How deep runs may start runs.
+pub const MAX_DEPTH: u32 = 8;
 
 /// What a piece hands back to the engine.
 pub struct StepOut {
@@ -43,6 +85,8 @@ pub struct State {
     pub config_sha: String,
     pub inputs: Map<String, Value>,
     pub steps: Map<String, Value>,
+    /// Every visit's output, oldest first, for pieces in a loop: `history.<piece>`.
+    pub history: Map<String, Value>,
     pub visits: BTreeMap<String, u32>,
     pub seq: u64,
     pub status: String,
@@ -57,9 +101,22 @@ pub struct State {
     pub parent: Option<String>,
     pub error: Option<String>,
     pub outputs: Value,
+    /// Shared with the runs this one starts, and with its parent's if it has one. Not recorded:
+    /// rebuilt from the record when a run resumes.
+    pub budget: Arc<Budget>,
+    /// 0 for a run started by a person or a service; one more for each run that started it.
+    pub depth: u32,
 }
 
 impl State {
+    fn record_output(&mut self, piece: &str, output: Value) {
+        let h = self.history.entry(piece.to_string()).or_insert_with(|| Value::Array(vec![]));
+        if let Some(a) = h.as_array_mut() {
+            a.push(output.clone());
+        }
+        self.steps.insert(piece.to_string(), output);
+    }
+
     pub fn add_cost(&mut self, c: &Value) {
         match c["usd"].as_f64() {
             Some(u) => self.usd += u,
@@ -81,9 +138,16 @@ impl State {
         json!({
             "inputs": self.inputs,
             "steps": self.steps,
+            "history": self.history,
             "vars": env.vars,
             "visits": self.visits,
-            "run": {"id": self.run_id, "agent": self.agent.name, "version": self.agent.version},
+            "run": {
+                "id": self.run_id, "agent": self.agent.name, "version": self.agent.version,
+                "usd": self.usd,
+                "spent_usd": self.budget.spent(),
+                "budget_usd": self.budget.limit,
+                "depth": self.depth,
+            },
         })
     }
 
@@ -105,19 +169,41 @@ impl<'a> Engine<'a> {
     }
 
     pub fn find_agent(&self, name: &str) -> Result<(std::path::PathBuf, Agent, String)> {
-        for (path, a) in crate::config::load_all(&self.env.agents_dir)? {
+        let (agents, broken) = crate::config::load_lenient(&self.env.agents_dir)?;
+        for (path, a) in agents {
             if a.name == name {
                 let text = std::fs::read_to_string(&path)?;
                 return Ok((path, a, text));
             }
         }
-        bail!("no agent named '{name}' in {}", self.env.agents_dir.display())
+        let also = if broken.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} config(s) there did not load: {})", broken.len(), broken.iter().map(|(p, e)| format!("{}: {e}", p.display())).collect::<Vec<_>>().join("; "))
+        };
+        bail!("no agent named '{name}' in {}{also}", self.env.agents_dir.display())
     }
 
-    /// Start a run. Returns when it finishes or pauses.
+    /// Start a run. Returns when it finishes or pauses. `parent` is a batch id, for a batch item.
     pub fn start(&self, agent_name: &str, given: &Map<String, Value>, parent: Option<&str>) -> Result<Value> {
+        self.start_inner(agent_name, given, parent, None)
+    }
+
+    /// Start a run for a map or call piece of another run; it shares that run's budget.
+    pub fn start_child(&self, agent_name: &str, given: &Map<String, Value>, parent: &Parent) -> Result<Value> {
+        if parent.depth + 1 > MAX_DEPTH {
+            bail!("runs started by runs are {MAX_DEPTH} deep; '{agent_name}' would go deeper (a graph calling itself?)");
+        }
+        self.start_inner(agent_name, given, Some(&parent.run_id), Some(parent))
+    }
+
+    fn start_inner(&self, agent_name: &str, given: &Map<String, Value>, parent: Option<&str>, from: Option<&Parent>) -> Result<Value> {
         let (path, agent, text) = self.find_agent(agent_name)?;
         let inputs = agent.resolve_inputs(given)?;
+        let budget = match from {
+            Some(p) => p.budget.clone(),
+            None => Budget::new(self.env.limits.budget_for(agent.budget_usd)?, 0.0),
+        };
         let sha = sha256_hex(text.as_bytes());
         records::save_config(&self.env.runs_dir, &sha, &text)?;
         let run_id = new_run_id(&agent.name);
@@ -134,9 +220,15 @@ impl<'a> Engine<'a> {
             "engine": crate::library::tool_string(),
             "environment": self.env.name,
             "parent": parent,
+            "parent_piece": from.map(|p| p.piece.clone()),
+            "parent_index": from.map(|p| p.index),
+            "depth": from.map(|p| p.depth + 1).unwrap_or(0),
+            "budget_usd": budget.limit,
             "inputs": inputs,
         }))?;
         let mut st = self.replay(&log)?;
+        st.budget = budget;
+        st.depth = from.map(|p| p.depth + 1).unwrap_or(0);
         let first = if st.agent.edges_from(crate::config::START).next().is_some() {
             match self.next_piece(&st, crate::config::START)? {
                 Some(f) => f,
@@ -163,6 +255,7 @@ impl<'a> Engine<'a> {
             config_sha: sha,
             inputs: first["inputs"].as_object().cloned().unwrap_or_default(),
             steps: Map::new(),
+            history: Map::new(),
             visits: BTreeMap::new(),
             seq: 0,
             status: "running".into(),
@@ -177,6 +270,8 @@ impl<'a> Engine<'a> {
             parent: first["parent"].as_str().map(String::from),
             error: None,
             outputs: Value::Null,
+            budget: Budget::new(None, 0.0),
+            depth: first["depth"].as_u64().unwrap_or(0) as u32,
         };
         for e in &events[1..] {
             st.seq = st.seq.max(e["seq"].as_u64().unwrap_or(0));
@@ -186,7 +281,9 @@ impl<'a> Engine<'a> {
                     if let Some(v) = e["visit"].as_u64() {
                         st.visits.insert(piece.clone(), v as u32);
                     }
-                    st.steps.insert(piece, e["output"].clone());
+                    if e["error"].is_null() {
+                        st.record_output(&piece, e["output"].clone());
+                    }
                     st.add_cost(&e["cost"]);
                     for a in e["assets"].as_array().into_iter().flatten() {
                         if let Some(s) = a.as_str() {
@@ -233,6 +330,7 @@ impl<'a> Engine<'a> {
         let log = RunLog::open(&self.env.runs_dir, run_id)?;
         let _lock = log.lock()?;
         let mut st = self.replay(&log)?;
+        st.budget = Budget::new(self.env.limits.budget_for(st.agent.budget_usd)?, st.usd);
         if st.status != "waiting" {
             bail!("run {run_id} is not waiting for an answer (it is {})", st.status);
         }
@@ -289,7 +387,7 @@ impl<'a> Engine<'a> {
             "reviewed": review,
             "by": answer.by,
         });
-        st.steps.insert(piece_id.clone(), output.clone());
+        st.record_output(&piece_id, output.clone());
         let next = if answer.decision == "stop" && !st.agent.edges_from(&piece_id).any(|e| e.on.as_deref() == Some("stop")) {
             None
         } else {
@@ -314,6 +412,7 @@ impl<'a> Engine<'a> {
         let _lock = log.lock()?;
         let events = log.events()?;
         let mut st = self.replay(&log)?;
+        st.budget = Budget::new(self.env.limits.budget_for(st.agent.budget_usd)?, st.usd);
         if st.status != "failed" {
             bail!("run {run_id} has not failed (it is {}); only a failed run can be rerun", st.status);
         }
@@ -405,9 +504,8 @@ impl<'a> Engine<'a> {
                 return Ok(self.summary(st));
             }
 
-            if let Some(limit) = self.env.limits.run_usd {
-                if st.usd >= limit && !matches!(piece.kind, PieceKind::Script(_)) {
-                    let msg = format!("run budget reached: ${:.4} spent, limit ${limit} (limits.run_usd)", st.usd);
+            if !matches!(piece.kind, PieceKind::Script(_) | PieceKind::File(_)) {
+                if let Some(msg) = st.budget.reached() {
                     return self.finish(log, st, "failed", Some(msg));
                 }
             }
@@ -422,8 +520,14 @@ impl<'a> Engine<'a> {
                     if let Some(o) = out.output.as_object_mut() {
                         o.insert("_seq".into(), json!(st.seq));
                     }
-                    st.steps.insert(id.clone(), out.output.clone());
+                    st.record_output(&id, out.output.clone());
                     st.add_cost(&out.cost);
+                    // A map or call piece's cost is its children's, already counted as they ran.
+                    if !matches!(piece.kind, PieceKind::Map(_) | PieceKind::Call(_)) {
+                        if let Some(u) = out.cost["usd"].as_f64() {
+                            st.budget.add(u);
+                        }
+                    }
                     st.assets.extend(out.assets.iter().cloned());
                     let n = self.next_piece(st, &id);
                     let n = match n {
@@ -548,6 +652,10 @@ impl<'a> Engine<'a> {
                 continue;
             }
             let log = RunLog { path: p };
+            // Runs started by a map or call piece show under their parent, not here.
+            if log.first_event().map(|e| !e["parent_piece"].is_null()).unwrap_or(false) {
+                continue;
+            }
             let st = match self.replay(&log) {
                 Ok(s) => s,
                 Err(_) => continue,
@@ -572,5 +680,133 @@ pub fn kind_name(k: &PieceKind) -> &'static str {
         PieceKind::Script(_) => "script",
         PieceKind::Approval(_) => "approval",
         PieceKind::Agent(_) => "agent",
+        PieceKind::Call(_) => "call",
+        PieceKind::Map(_) => "map",
+        PieceKind::File(_) => "file",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(p: &std::path::Path, s: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    }
+
+    /// A parent maps a list through a child agent, calls it once more, writes a file, and loops
+    /// three times reading its own history. Long inputs go to blobs and are read back.
+    #[test]
+    fn map_call_file_loop_and_blobs() {
+        let dir = std::env::temp_dir().join(format!("rgw-test-{}", uuid::Uuid::new_v4().simple()));
+        write(&dir.join("environment.toml"), "name = \"test\"\nlibrary = \"library\"\n[limits]\nrun_usd = 1.0\n");
+        write(&dir.join("agents/child.toml"), r#"
+name = "child"
+version = "1"
+description = "Doubles a number and keeps a note."
+[[inputs]]
+name = "n"
+type = "integer"
+[[inputs]]
+name = "note"
+required = false
+[[pieces]]
+id = "keep"
+kind = "file"
+action = "write"
+path = "out/{{ inputs.n }}.txt"
+content = "{{ inputs.note }}"
+[outputs]
+doubled = "{{ inputs.n * 2 }}"
+bytes = "{{ steps.keep.bytes }}"
+"#);
+        write(&dir.join("agents/parent.toml"), r#"
+name = "parent"
+version = "1"
+description = "Maps, calls, writes and loops."
+[[inputs]]
+name = "list"
+type = "array"
+[[pieces]]
+id = "each"
+kind = "map"
+agent = "child"
+over = "inputs.list"
+concurrency = 3
+[pieces.inputs]
+n = "{{ item }}"
+note = "{{ 'x' * 9000 if index == 0 else 'short' }}"
+[[pieces]]
+id = "one"
+kind = "call"
+agent = "child"
+[pieces.inputs]
+n = 21
+[[pieces]]
+id = "save"
+kind = "file"
+action = "append"
+format = "jsonl"
+path = "out/rounds.jsonl"
+content = { round = "{{ visits.save }}", sum = "{{ steps.each.outputs | map(attribute='doubled') | sum }}" }
+[[pieces]]
+id = "back"
+kind = "file"
+action = "read"
+format = "jsonl"
+path = "out/rounds.jsonl"
+[[edges]]
+from = "each"
+to = "one"
+[[edges]]
+from = "one"
+to = "save"
+[[edges]]
+from = "save"
+to = "back"
+[[edges]]
+from = "back"
+to = "save"
+when = "visits.save < 3"
+[outputs]
+sum = "{{ steps.each.outputs | map(attribute='doubled') | sum }}"
+one = "{{ steps.one.outputs.doubled }}"
+rounds = "{{ history.save | length }}"
+rows = "{{ steps.back.count }}"
+done = "{{ steps.each.done }}"
+"#);
+        let env = Environment::load(&dir.join("environment.toml")).unwrap();
+        let eng = Engine::new(&env);
+        let mut given = Map::new();
+        given.insert("list".into(), json!([1, 2, 3, 4, 5]));
+        let s = eng.start("parent", &given, None).unwrap();
+        assert_eq!(s["status"], "done", "{s:#}");
+        assert_eq!(s["outputs"]["sum"], 30);
+        assert_eq!(s["outputs"]["one"], 42);
+        assert_eq!(s["outputs"]["rounds"], 3);
+        assert_eq!(s["outputs"]["rows"], 3);
+        assert_eq!(s["outputs"]["done"], 5);
+        // The long note went to a blob, and the child's run reads it back.
+        assert!(std::fs::read_dir(dir.join("runs/blobs")).unwrap().count() >= 1);
+        let status = eng.status(s["run_id"].as_str().unwrap()).unwrap();
+        assert_eq!(status["status"], "done");
+        // Children are not listed on their own.
+        let listed = eng.list(50, false).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn budgets_are_capped_by_the_environment() {
+        let l = crate::env::Limits { run_usd: Some(2.0), max_budget_usd: Some(25.0), ..Default::default() };
+        assert_eq!(l.budget_for(None).unwrap(), Some(2.0));
+        assert_eq!(l.budget_for(Some(25.0)).unwrap(), Some(25.0));
+        assert!(l.budget_for(Some(26.0)).is_err());
+        let b = Budget::new(Some(1.0), 0.0);
+        b.add(0.6);
+        assert!(b.reached().is_none());
+        b.add(0.5);
+        assert!(b.reached().is_some());
     }
 }

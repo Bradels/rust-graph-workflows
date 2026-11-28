@@ -45,10 +45,17 @@ impl RunLog {
         Ok(RunLog { path })
     }
 
+    /// `<runs_dir>/blobs`: long texts kept once, by sha256.
+    fn blobs(&self) -> PathBuf {
+        let runs_dir = self.path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).unwrap_or(Path::new("."));
+        runs_dir.join("blobs")
+    }
+
     pub fn append(&self, mut event: Value) -> Result<()> {
         if event.get("ts").is_none() {
             event["ts"] = json!(now());
         }
+        externalize(&mut event, &self.blobs())?;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
@@ -57,12 +64,27 @@ impl RunLog {
         Ok(())
     }
 
+    /// Every event, with long texts read back from the blobs.
     pub fn events(&self) -> Result<Vec<Value>> {
         let text = std::fs::read_to_string(&self.path)?;
+        let blobs = self.blobs();
         text.lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).with_context(|| format!("bad line in {}", self.path.display())))
+            .map(|l| {
+                let mut v: Value = serde_json::from_str(l).with_context(|| format!("bad line in {}", self.path.display()))?;
+                internalize(&mut v, &blobs)?;
+                Ok(v)
+            })
             .collect()
+    }
+
+    /// The first event only (the start), without reading the rest of the file.
+    pub fn first_event(&self) -> Result<Value> {
+        use std::io::BufRead;
+        let f = std::fs::File::open(&self.path)?;
+        let mut line = String::new();
+        std::io::BufReader::new(f).read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
     }
 
     /// Only one process advances a run at a time.
@@ -80,6 +102,66 @@ impl Drop for RunLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Texts this long or longer are kept once in `blobs/<sha256>.txt` and recorded as
+/// `{"$blob": sha256, "bytes": n}`. A text used by many runs (a long prompt) is stored once.
+pub const BLOB_MIN_BYTES: usize = 8 * 1024;
+
+fn externalize(v: &mut Value, dir: &Path) -> Result<()> {
+    match v {
+        Value::String(s) if s.len() >= BLOB_MIN_BYTES => {
+            let sha = crate::util::sha256_hex(s.as_bytes());
+            let p = dir.join(format!("{sha}.txt"));
+            if !p.exists() {
+                std::fs::create_dir_all(dir)?;
+                let tmp = dir.join(format!("{sha}.{}.tmp", uuid::Uuid::new_v4().simple()));
+                std::fs::write(&tmp, s.as_bytes())?;
+                if std::fs::rename(&tmp, &p).is_err() {
+                    let _ = std::fs::remove_file(&tmp); // another run wrote the same text first
+                }
+            }
+            *v = json!({"$blob": sha, "bytes": s.len()});
+        }
+        Value::Array(a) => {
+            for x in a {
+                externalize(x, dir)?;
+            }
+        }
+        Value::Object(o) => {
+            for (_, x) in o.iter_mut() {
+                externalize(x, dir)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn internalize(v: &mut Value, dir: &Path) -> Result<()> {
+    match v {
+        Value::Object(o) if o.len() == 2 && o.contains_key("$blob") && o.contains_key("bytes") => {
+            let sha = o["$blob"].as_str().unwrap_or("").to_string();
+            if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("bad blob reference {sha:?}");
+            }
+            let p = dir.join(format!("{sha}.txt"));
+            let text = std::fs::read_to_string(&p).with_context(|| format!("blob {} is missing", p.display()))?;
+            *v = Value::String(text);
+        }
+        Value::Array(a) => {
+            for x in a {
+                internalize(x, dir)?;
+            }
+        }
+        Value::Object(o) => {
+            for (_, x) in o.iter_mut() {
+                internalize(x, dir)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub fn save_config(dir: &Path, sha: &str, text: &str) -> Result<()> {

@@ -21,6 +21,12 @@ impl Templates {
         env.add_filter("tojson_pretty", |v: JValue| -> String {
             serde_json::to_string_pretty(&v).unwrap_or_default()
         });
+        // Text holding JSON (a script's output, a file) as a value.
+        env.add_filter("fromjson", |s: String| -> Result<JValue, minijinja::Error> {
+            let v: Value = serde_json::from_str(&s)
+                .map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("fromjson: {e}")))?;
+            Ok(JValue::from(Serde(v)))
+        });
         Templates { env }
     }
 

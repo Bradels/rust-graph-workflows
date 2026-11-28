@@ -33,7 +33,13 @@ pub struct Agent {
     /// What the run hands back when it finishes: name -> template.
     #[serde(default)]
     pub outputs: Map<String, Value>,
+    /// The most a run of this agent (with every run it starts) may spend, in known USD. Without it
+    /// the environment's `limits.run_usd` applies; with it, it may not go above `limits.max_budget_usd`.
+    pub budget_usd: Option<f64>,
 }
+
+/// Input types a run accepts. `array`, `object` and `any` take JSON as it is.
+pub const INPUT_TYPES: [&str; 7] = ["string", "number", "integer", "boolean", "array", "object", "any"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +101,67 @@ pub enum PieceKind {
     Approval(ApprovalPiece),
     /// A model that uses tools, in a loop, until it is done. The tools come from an MCP server.
     Agent(AgentPiece),
+    /// Runs another agent once and hands back its outputs.
+    Call(CallPiece),
+    /// Runs another agent once for each item of a list, several at a time, and collects the outputs.
+    Map(MapPiece),
+    /// Reads or writes a file: text, JSON or JSON lines.
+    File(FilePiece),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallPiece {
+    /// The agent to run (by name).
+    pub agent: String,
+    /// Its inputs: name -> template.
+    #[serde(default)]
+    pub inputs: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapPiece {
+    /// The agent each item runs through (by name).
+    pub agent: String,
+    /// An expression for the list, e.g. `steps.load.json.turns`.
+    pub over: String,
+    /// The child's inputs: name -> template. Templates also read `item` and `index`.
+    #[serde(default)]
+    pub inputs: Map<String, Value>,
+    /// How many children run at once (4 by default).
+    pub concurrency: Option<usize>,
+    /// `keep` (default): a failed child is recorded and the rest go on. `fail`: the piece fails.
+    #[serde(default = "keep")]
+    pub on_error: String,
+}
+
+fn keep() -> String {
+    "keep".into()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilePiece {
+    /// `read`, `write` or `append`.
+    pub action: String,
+    /// A template. Relative paths are relative to the environment file's folder.
+    pub path: String,
+    /// `text` (default), `json` or `jsonl`.
+    #[serde(default = "text_format")]
+    pub format: String,
+    /// What to write: a template (text) or any value whose strings are templates (json, jsonl).
+    pub content: Option<Value>,
+    /// Reading a file that is not there: `fail` (default) or `null`.
+    #[serde(default = "fail_word")]
+    pub missing: String,
+}
+
+fn text_format() -> String {
+    "text".into()
+}
+fn fail_word() -> String {
+    "fail".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -130,7 +197,7 @@ pub struct ToolSource {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelPiece {
-    /// `anthropic` or `openrouter`.
+    /// `anthropic`, `openrouter`, or `claude-code` (the local `claude` program, on its own login).
     pub provider: String,
     pub model: String,
     pub system: Option<String>,
@@ -138,10 +205,23 @@ pub struct ModelPiece {
     /// Parse the reply as JSON (code fences are stripped).
     #[serde(default)]
     pub json: bool,
+    /// A JSON schema the reply must follow (structured output). Implies `json`.
+    pub schema: Option<Value>,
+    /// A reply that is not the JSON asked for: `fail` (default) or `null` (output.json is null and
+    /// output.json_error says why, so a list of runs can count it instead of stopping).
+    #[serde(default = "fail_word")]
+    pub on_bad_json: String,
     pub max_tokens: Option<u32>,
-    /// Anthropic only: low, medium, high, xhigh, max.
+    /// low, medium, high, xhigh, max (anthropic and claude-code).
     pub effort: Option<String>,
+    /// Cache the system prompt (anthropic; on by default). claude-code caches on its own.
+    #[serde(default = "yes")]
+    pub cache: bool,
+    /// How long one call may take (600 s by default).
+    pub timeout_secs: Option<u64>,
 }
+
+pub const MODEL_PROVIDERS: [&str; 3] = ["anthropic", "openrouter", "claude-code"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +260,15 @@ pub struct ScriptPiece {
     pub timeout_secs: Option<u64>,
     #[serde(default = "yes")]
     pub fail_on_error: bool,
+    /// Text sent to the command's standard input (a template; a value is sent as JSON). Use it for
+    /// data too big for the command line.
+    pub stdin: Option<Value>,
+    /// Parse standard output as JSON into output.json.
+    #[serde(default)]
+    pub json: bool,
+    /// Keep at most this many bytes of standard output in the record (20,000 by default; with
+    /// `json` the whole output is parsed and kept).
+    pub max_output: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -259,8 +348,8 @@ impl Agent {
             if !inputs.insert(i.name.as_str()) {
                 bail!("input '{}' is listed twice", i.name);
             }
-            if !["string", "number", "integer", "boolean"].contains(&i.ty.as_str()) {
-                bail!("input '{}' has unknown type '{}'", i.name, i.ty);
+            if !INPUT_TYPES.contains(&i.ty.as_str()) {
+                bail!("input '{}' has unknown type '{}' (one of {:?})", i.name, i.ty, INPUT_TYPES);
             }
         }
         for e in &self.edges {
@@ -297,8 +386,41 @@ impl Agent {
                 }
             }
             if let PieceKind::Model(m) = &p.kind {
-                if !["anthropic", "openrouter"].contains(&m.provider.as_str()) {
-                    bail!("model piece '{}': provider must be anthropic or openrouter", p.id);
+                if !MODEL_PROVIDERS.contains(&m.provider.as_str()) {
+                    bail!("model piece '{}': provider must be one of {:?}", p.id, MODEL_PROVIDERS);
+                }
+                if !["fail", "null"].contains(&m.on_bad_json.as_str()) {
+                    bail!("model piece '{}': on_bad_json must be fail or null", p.id);
+                }
+            }
+            if let PieceKind::Map(m) = &p.kind {
+                if !["keep", "fail"].contains(&m.on_error.as_str()) {
+                    bail!("map piece '{}': on_error must be keep or fail", p.id);
+                }
+                if m.concurrency == Some(0) {
+                    bail!("map piece '{}': concurrency must be at least 1", p.id);
+                }
+                if !valid_name(&m.agent) {
+                    bail!("map piece '{}': '{}' is not an agent name", p.id, m.agent);
+                }
+            }
+            if let PieceKind::Call(c) = &p.kind {
+                if !valid_name(&c.agent) {
+                    bail!("call piece '{}': '{}' is not an agent name", p.id, c.agent);
+                }
+            }
+            if let PieceKind::File(f) = &p.kind {
+                if !["read", "write", "append"].contains(&f.action.as_str()) {
+                    bail!("file piece '{}': action must be read, write or append", p.id);
+                }
+                if !["text", "json", "jsonl"].contains(&f.format.as_str()) {
+                    bail!("file piece '{}': format must be text, json or jsonl", p.id);
+                }
+                if !["fail", "null"].contains(&f.missing.as_str()) {
+                    bail!("file piece '{}': missing must be fail or null", p.id);
+                }
+                if f.action != "read" && f.content.is_none() {
+                    bail!("file piece '{}': {} needs content", p.id, f.action);
                 }
             }
             if let PieceKind::Agent(a) = &p.kind {
@@ -321,7 +443,9 @@ impl Agent {
         let mut required = vec![];
         for i in &self.inputs {
             let mut p = Map::new();
-            p.insert("type".into(), Value::String(i.ty.clone()));
+            if i.ty != "any" {
+                p.insert("type".into(), Value::String(i.ty.clone()));
+            }
             if !i.description.is_empty() {
                 p.insert("description".into(), Value::String(i.description.clone()));
             }
@@ -389,6 +513,9 @@ impl Agent {
                 PieceKind::Script(s) => ("script", s.command[0].clone()),
                 PieceKind::Approval(_) => ("approval", "wait for review".to_string()),
                 PieceKind::Agent(a) => ("agent", format!("{} with tools", a.model)),
+                PieceKind::Call(c) => ("call", format!("runs {}", c.agent)),
+                PieceKind::Map(m) => ("map", format!("runs {} for each of {}", m.agent, m.over)),
+                PieceKind::File(f) => ("file", format!("{} {}", f.action, f.path)),
             };
             let label = format!("{}<br/>{}: {}", p.id, kind, mermaid_text(&detail));
             match p.kind {
@@ -433,6 +560,15 @@ fn coerce(v: &Value, ty: &str) -> Result<Value> {
         ("number", Value::String(s)) => serde_json::json!(s.trim().parse::<f64>()?),
         ("integer", Value::String(s)) => serde_json::json!(s.trim().parse::<i64>()?),
         ("boolean", Value::String(s)) => Value::Bool(matches!(s.trim(), "true" | "yes" | "1")),
+        ("any", _) | ("array", Value::Array(_)) | ("object", Value::Object(_)) => v.clone(),
+        // From the command line or a form, JSON arrives as text.
+        ("array" | "object", Value::String(s)) => {
+            let parsed: Value = serde_json::from_str(s).context("not JSON")?;
+            match (ty, &parsed) {
+                ("array", Value::Array(_)) | ("object", Value::Object(_)) => parsed,
+                _ => bail!("got {}", parsed),
+            }
+        }
         _ => bail!("got {}", v),
     })
 }
@@ -442,24 +578,31 @@ pub fn valid_name(s: &str) -> bool {
         && s.split('-').all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
 }
 
-/// Every agent config in a folder, by name.
-pub fn load_all(dir: &Path) -> Result<Vec<(PathBuf, Agent)>> {
-    let mut out = vec![];
+/// Every agent config that loads, and the ones that don't with why. One broken file does not stop
+/// the others from running.
+pub fn load_lenient(dir: &Path) -> Result<(Vec<(PathBuf, Agent)>, Vec<(PathBuf, String)>)> {
+    let mut out: Vec<(PathBuf, Agent)> = vec![];
+    let mut broken = vec![];
     if !dir.exists() {
-        return Ok(out);
+        return Ok((out, broken));
     }
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
         if p.extension().and_then(|e| e.to_str()) == Some("toml") {
-            let (a, _) = Agent::load(&p)?;
-            if out.iter().any(|(_, b): &(PathBuf, Agent)| b.name == a.name) {
-                bail!("two agent configs are named '{}'", a.name);
+            match Agent::load(&p) {
+                Ok((a, _)) => {
+                    if out.iter().any(|(_, b)| b.name == a.name) {
+                        broken.push((p, format!("a second agent config named '{}'", a.name)));
+                        continue;
+                    }
+                    out.push((p, a));
+                }
+                Err(e) => broken.push((p, format!("{e:#}"))),
             }
-            out.push((p, a));
         }
     }
-    Ok(out)
+    Ok((out, broken))
 }
 
 #[cfg(test)]
@@ -469,7 +612,8 @@ mod tests {
     #[test]
     fn example_agents_parse_and_draw() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("agents");
-        let all = load_all(&dir).unwrap();
+        let (all, broken) = load_lenient(&dir).unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
         assert!(all.len() >= 4);
         for (_, a) in &all {
             assert!(a.mermaid().starts_with("flowchart TD"));
